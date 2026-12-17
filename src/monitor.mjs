@@ -1,0 +1,136 @@
+import { execFile } from 'node:child_process';
+import { once } from 'node:events';
+import { rmSync, statSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { readQuota } from './app-server.mjs';
+import { assess, readSettings, windowLabel } from './quota.mjs';
+import { key, listFiles, readJson, writeJson } from './storage.mjs';
+
+export async function sample(codexHome, paths, settings, failures = 0, signal) {
+  let result;
+  try {
+    result = await readQuota({ codexHome, executable: settings.codexExecutable, signal });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    result = { state: 'error', reason: error.message };
+  }
+  const sampledAt = Date.now();
+  const recent = readJson(paths.activity)?.at;
+  const interval = sampledAt - recent < settings.idleSeconds * 1000 ? settings.activeSeconds : settings.idleSeconds;
+  const status = { ...result, sampledAt, validUntil: sampledAt + 2 * interval * 1000 };
+  const decision = assess(status, settings, sampledAt);
+  let delay = interval;
+  if (status.state !== 'ok') {
+    delay = Math.max(interval, Math.min(900, 90 * 2 ** Math.min(failures, 4)));
+  } else if (decision && decision.level !== 'normal') {
+    delay = Math.min(interval, settings.nearLimitSeconds);
+  }
+  for (const bucket of status.buckets ?? []) {
+    for (const window of bucket.windows) {
+      if (window.resetsAt > sampledAt) {
+        delay = Math.min(delay, Math.max(15, Math.ceil((window.resetsAt - sampledAt) / 1000)));
+      }
+    }
+  }
+  status.validUntil = sampledAt + 2 * delay * 1000;
+  return { status, decision, delay };
+}
+
+function notify(decision) {
+  const { limiting } = decision;
+  const message = `${limiting.remaining}% remains in the ${windowLabel(limiting.minutes)} window.`;
+  const action = decision.level === 'warn' ? 'Keep the next step small.' : 'Finish safely and save a handoff.';
+  const script = `
+    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    $notice = New-Object System.Windows.Forms.NotifyIcon
+    try {
+      $notice.Icon = [System.Drawing.SystemIcons]::Information
+      $notice.Visible = $true
+      $notice.ShowBalloonTip(5000, 'Codex Quota Guard', $env:QUOTA_GUARD_NOTICE, 'Warning')
+      Start-Sleep -Seconds 6
+    } finally { $notice.Dispose() }
+  `;
+  execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+    env: { ...process.env, QUOTA_GUARD_NOTICE: `${message} ${action}` },
+    windowsHide: true,
+    timeout: 10_000,
+  }, error => {
+    if (error) process.stderr.write('Could not show the Windows quota notification.\n');
+  });
+}
+
+function prune(paths, retentionDays, now) {
+  const cutoff = now - retentionDays * 86_400_000;
+  const patterns = [
+    [paths.events, /^[a-f0-9]{64}-\d+-[a-f0-9-]{36}\.json$/],
+    [paths.notices, /^[a-f0-9]{64}\.json$/],
+  ];
+  for (const [folder, pattern] of patterns) {
+    for (const file of listFiles(folder)) {
+      if (!pattern.test(file)) continue;
+      const path = join(folder, file);
+      if (statSync(path, { throwIfNoEntry: false })?.mtimeMs < cutoff) rmSync(path, { force: true });
+    }
+  }
+}
+
+export async function runMonitor(codexHome, paths, signal) {
+  if (process.platform !== 'win32') throw new Error('The first background monitor targets Windows.');
+  const pipe = `\\\\.\\pipe\\codex-quota-guard-${key(paths.root.toLowerCase()).slice(0, 32)}`;
+  // The pipe is a process lock. It never accepts commands or returns account data.
+  const lock = createServer(socket => socket.destroy());
+  lock.listen(pipe);
+  try {
+    await once(lock, 'listening');
+  } catch (error) {
+    if (error.code === 'EADDRINUSE') throw new Error('Quota Guard is already running for this Codex home.');
+    throw error;
+  }
+  let notification;
+  let failures = 0;
+  let nextPrune = 0;
+  try {
+    let delay = 0;
+    while (!signal.aborted) {
+      await sleep(delay * 1000, undefined, { signal });
+      try {
+        const settings = readSettings(paths.settings);
+        const update = await sample(codexHome, paths, settings, failures, signal);
+        writeJson(paths.status, update.status);
+        delay = update.delay;
+        failures = update.status.state === 'ok' ? 0 : failures + 1;
+        const { decision, status } = update;
+        if (decision?.level === 'normal') notification = undefined;
+        if (decision && decision.level !== 'normal' && settings.notifications) {
+          const id = key(status.accountKey, decision.level, decision.limiting.resetsAt, decision.limiting.minutes);
+          if (id !== notification) {
+            notify(decision);
+            notification = id;
+          }
+        }
+        if (status.sampledAt >= nextPrune) {
+          prune(paths, settings.retentionDays, status.sampledAt);
+          nextPrune = status.sampledAt + 86_400_000;
+        }
+        // Recheck activity while idle so a newly opened chat doesn't wait the whole idle interval.
+        const due = Date.now() + delay * 1000;
+        while (delay > 15 && failures === 0) {
+          await sleep(15_000, undefined, { signal });
+          const activity = readJson(paths.activity)?.at;
+          const activeDue = activity > status.sampledAt ? status.sampledAt + settings.activeSeconds * 1000 : due;
+          delay = Math.max(0, Math.ceil((Math.min(due, activeDue) - Date.now()) / 1000));
+        }
+      } catch (error) {
+        if (signal.aborted) break;
+        process.stderr.write(`Quota Guard monitor: ${error.message}\n`);
+        delay = 90;
+      }
+    }
+  } catch (error) {
+    if (!signal.aborted) throw error;
+  } finally {
+    lock.close();
+  }
+}

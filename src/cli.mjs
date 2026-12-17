@@ -1,0 +1,107 @@
+import { execFileSync } from 'node:child_process';
+import { mkdirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { configureHooks } from './configure.mjs';
+import { handleHook, recoveryEvents } from './hooks.mjs';
+import { runMonitor, sample } from './monitor.mjs';
+import { assess, readSettings } from './quota.mjs';
+import { readJson, statePaths } from './storage.mjs';
+
+const [command, explicitHome, sessionId] = process.argv.slice(2);
+const print = value => process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
+
+function gitState(cwd) {
+  if (!cwd) return null;
+  const git = (...args) => {
+    try {
+      return execFileSync('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', cwd, ...args], {
+        encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 2500,
+      }).trimEnd();
+    } catch {
+      return null;
+    }
+  };
+  const root = git('rev-parse', '--show-toplevel');
+  if (!root) return null;
+  return {
+    root,
+    branch: git('branch', '--show-current') || null,
+    head: git('rev-parse', '--verify', 'HEAD'),
+    changes: git('status', '--porcelain=v1'),
+    scope: 'Current worktree; changes may belong to other sessions.',
+  };
+}
+
+async function main() {
+  if (!command || ['--help', '-h'].includes(command)) {
+    process.stdout.write('Usage: node src/cli.mjs <run|probe|status|install-hooks|uninstall-hooks|recover> [codex-home]\n'
+      + 'For recovery: node src/cli.mjs recover <codex-home> [session-id]\n');
+    return;
+  }
+  const codexHome = resolve(explicitHome || process.env.CODEX_HOME || join(homedir(), '.codex'));
+  const paths = statePaths(codexHome);
+  switch (command) {
+    case 'hook': {
+      let data = '';
+      for await (const chunk of process.stdin.setEncoding('utf8')) {
+        data += chunk;
+        if (data.length > 2_000_000) return;
+      }
+      const output = handleHook(paths, JSON.parse(data));
+      if (output) print(output);
+      return;
+    }
+    case 'install-hooks':
+    case 'uninstall-hooks': {
+      const file = configureHooks(codexHome, paths, fileURLToPath(import.meta.url), command === 'install-hooks');
+      process.stdout.write(`${file}\n`);
+      return;
+    }
+    case 'status': {
+      const status = readJson(paths.status);
+      const decision = assess(status, readSettings(paths.settings));
+      print(status ? { ...status, freshness: Date.now() < status.validUntil ? 'current' : 'expired', decision }
+        : { state: 'unavailable', reason: 'The background monitor has not saved an account sample yet.' });
+      return;
+    }
+    case 'recover': {
+      const events = recoveryEvents(paths, sessionId);
+      if (!sessionId) {
+        const sessions = new Map();
+        for (const event of events) if (!sessions.has(event.sessionId)) sessions.set(event.sessionId, event);
+        print([...sessions.values()]);
+      } else {
+        print({ sessionId, events, worktree: gitState(events.find(event => event.cwd)?.cwd),
+          hint: 'Reopen the original session and verify unfinished tools and external work before continuing.' });
+      }
+      return;
+    }
+    case 'probe': {
+      mkdirSync(codexHome, { recursive: true });
+      const { status, decision } = await sample(codexHome, paths, readSettings(paths.settings));
+      print({ ...status, decision });
+      if (status.state !== 'ok') process.exitCode = 1;
+      return;
+    }
+    case 'run': {
+      mkdirSync(codexHome, { recursive: true });
+      const controller = new AbortController();
+      process.on('SIGINT', () => controller.abort());
+      process.on('SIGTERM', () => controller.abort());
+      await runMonitor(codexHome, paths, controller.signal);
+      return;
+    }
+    default: throw new Error(`Unknown command: ${command}`);
+  }
+}
+
+try {
+  await main();
+} catch (error) {
+  if (command !== 'hook') {
+    process.stderr.write(`${error.message}\n`);
+    process.exitCode = 1;
+  }
+}
