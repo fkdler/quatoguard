@@ -95,7 +95,7 @@ export async function readQuota({ codexHome, executable = null, timeout = 15_000
     return {
       state: 'ok', buckets, userAgent,
       plan: account.planType ?? null,
-      accountKey: key(account.email ?? null, account.planType ?? null),
+      accountKey: account.email ? key(account.email, account.planType ?? null) : null,
     };
   } finally {
     reader.close();

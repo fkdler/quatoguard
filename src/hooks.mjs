@@ -31,7 +31,9 @@ export function handleHook(paths, input, now = Date.now()) {
   const decision = assess(status, readSettings(paths.settings), now);
   if (!decision || decision.level === 'normal') return;
   const { level, limiting } = decision;
-  const id = key(sessionId, turnId, status.accountKey, level, limiting.minutes, limiting.resetsAt);
+  // A long turn can pass several useful checkpoints within the same critical band.
+  const milestone = level === 'critical' ? [0, 1, 3].find(value => limiting.remaining <= value) : undefined;
+  const id = key(sessionId, turnId, status.accountKey, level, limiting.minutes, limiting.resetsAt, milestone);
   mkdirSync(paths.notices, { recursive: true, mode: 0o700 });
   try {
     writeFileSync(join(paths.notices, `${id}.json`), '', { flag: 'wx', mode: 0o600 });
@@ -39,7 +41,7 @@ export function handleHook(paths, input, now = Date.now()) {
     if (error.code === 'EEXIST') return;
     throw error;
   }
-  return { hookSpecificOutput: { hookEventName: event, additionalContext: advisory(decision) } };
+  return { hookSpecificOutput: { hookEventName: event, additionalContext: advisory(decision, event) } };
 }
 
 export function recoveryEvents(paths, sessionId) {

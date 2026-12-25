@@ -90,11 +90,33 @@ async function main() {
       const controller = new AbortController();
       process.on('SIGINT', () => controller.abort());
       process.on('SIGTERM', () => controller.abort());
-      await runMonitor(codexHome, paths, controller.signal);
+      const tray = sessionId === '--tray';
+      if (tray) {
+        // The tray owns the write end. Closing it also stops the monitor on host exit.
+        process.stdin.on('end', () => controller.abort());
+        process.stdin.resume();
+      }
+      try {
+        await runMonitor(codexHome, paths, controller.signal, tray ? sendTrayUpdate : undefined);
+      } finally {
+        if (tray) process.stdin.pause();
+      }
       return;
     }
     default: throw new Error(`Unknown command: ${command}`);
   }
+}
+
+function sendTrayUpdate(status, decision, alert) {
+  const windows = (decision?.windows ?? []).map(window => {
+    const name = window.minutes === 300 ? '5 小时' : window.minutes === 10080 ? '本周'
+      : window.minutes ? `${window.minutes} 分钟` : '共享额度';
+    return { label: `${name}剩余 ${window.remaining}%`, reset: window.resetsAt };
+  });
+  process.stdout.write(JSON.stringify({
+    state: status.state, sampledAt: status.sampledAt, validUntil: status.validUntil,
+    level: decision?.level, windows, alert,
+  }) + '\n');
 }
 
 try {

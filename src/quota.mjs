@@ -59,32 +59,84 @@ export function normalizeLimits(result) {
   return [...snapshots].map(([id, snapshot]) => normalizeBucket(id, snapshot));
 }
 
+function sharedWindows(status) {
+  return status.buckets.find(bucket => bucket.id === 'codex')?.windows ?? [];
+}
+
+// Keep a short, in-memory history of account readings. Never infer per-task usage.
+export function observeUsage(history, status) {
+  const { sampledAt, validUntil, accountKey } = status;
+  const last = history.at(-1);
+  if (last && (last.accountKey !== accountKey || sampledAt < last.sampledAt || sampledAt >= last.validUntil)) {
+    history.length = 0;
+  }
+  if (status.state !== 'ok' || !accountKey) {
+    history.length = 0;
+    return;
+  }
+  const windows = sharedWindows(status);
+  while (history.length && sampledAt - history[0].sampledAt > 15 * 60_000) history.shift();
+  for (const window of windows) {
+    if (!window.minutes || !window.resetsAt || window.resetsAt <= sampledAt) continue;
+    let first;
+    let count = 1;
+    let remaining = window.remaining;
+    for (let index = history.length - 1; index >= 0; index--) {
+      const previous = history[index];
+      const match = previous.windows.find(item => item.minutes === window.minutes && item.resetsAt === window.resetsAt);
+      if (!match || match.remaining < remaining) break;
+      remaining = match.remaining;
+      first = previous;
+      count++;
+    }
+    const drop = Number((remaining - window.remaining).toFixed(2));
+    if (count >= 3 && sampledAt - first.sampledAt >= 5 * 60_000 && drop > 0) {
+      window.trend = {
+        minutes: Math.round((sampledAt - first.sampledAt) / 60_000),
+        drop,
+      };
+    }
+  }
+  history.push({ sampledAt, validUntil, accountKey, windows });
+}
+
 export function assess(status, settings, now = Date.now()) {
-  if (status?.state !== 'ok' || now >= status.validUntil || now < status.sampledAt) return null;
-  const windows = status.buckets.find(bucket => bucket.id === 'codex')?.windows ?? [];
-  const limiting = windows.filter(window => window.resetsAt === null || now < window.resetsAt)
-    .reduce((lowest, window) => !lowest || window.remaining < lowest.remaining ? window : lowest, null);
+  if (status?.state !== 'ok' || !Number.isFinite(status.validUntil) || !Number.isFinite(status.sampledAt)
+    || now >= status.validUntil || now < status.sampledAt) return null;
+  const windows = sharedWindows(status).filter(window => window.resetsAt === null || now < window.resetsAt);
+  const limiting = windows.reduce((lowest, window) => !lowest || window.remaining < lowest.remaining ? window : lowest, null);
   if (!limiting) return null;
   const remaining = limiting.remaining;
   let level = 'normal';
   if (remaining <= settings.criticalRemaining) level = 'critical';
-  else if (remaining <= settings.wrapUpRemaining) level = 'wrap-up';
+  else if (remaining <= settings.wrapUpRemaining) level = 'low';
   else if (remaining <= settings.warnRemaining) level = 'warn';
-  return { level, limiting };
+  return { level, limiting, windows, sampledAt: status.sampledAt, plan: status.plan };
 }
 
 export function windowLabel(minutes) {
   if (minutes === 300) return '5-hour';
   if (minutes === 10080) return 'weekly';
-  return minutes ? `${minutes}-minute` : 'quota';
+  return minutes ? `${minutes}-minute` : 'unspecified';
 }
 
-export function advisory(decision) {
-  const { level, limiting } = decision;
-  const reset = limiting.resetsAt ? ` Reset at ${new Date(limiting.resetsAt).toISOString()}.` : '';
-  const head = `Codex Quota Guard: ${limiting.remaining}% remains in the ${windowLabel(limiting.minutes)} window.${reset}`;
-  if (level === 'warn') {
-    return `${head} Finish a small verifiable step. Defer new long-running work and new subagents.`;
+export function quotaSummary(decision) {
+  const plan = /^[a-z0-9_-]{1,32}$/i.test(decision.plan ?? '') ? ` (${decision.plan})` : '';
+  const windows = decision.windows.map(window => {
+    const reset = window.resetsAt ? new Date(window.resetsAt).toISOString() : 'unknown';
+    return `${windowLabel(window.minutes)} window: ${window.remaining}% remaining, reset ${reset}.`;
+  });
+  return `Codex Quota Guard${plan} sampled ${new Date(decision.sampledAt).toISOString()}. ${windows.join(' ')}`;
+}
+
+export function advisory(decision, event) {
+  const info = [quotaSummary(decision)];
+  const changes = decision.windows.filter(window => window.trend)
+    .map(({ minutes, trend }) => `${windowLabel(minutes)}: down ${trend.drop} percentage points over ~${trend.minutes} min`);
+  info.push(changes.length ? `Account-wide changes (may include other sessions): ${changes.join(', ')}.`
+    : 'Recent usage trend unknown.');
+  if (event === 'PostToolUse' && ['low', 'critical'].includes(decision.level)) {
+    info.push('For ongoing work, consider the original goal and remaining steps when choosing a recoverable checkpoint. If you pause, note progress, unfinished work and any tasks still running.');
   }
-  return `${head} At the next safe boundary, stop expanding the task. Preserve current edits and report completed work, remaining work, verification, and the exact next step in your final reply. Then end this turn. Leave any in-flight external work documented.`;
+  return info.join(' ');
 }

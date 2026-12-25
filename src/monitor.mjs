@@ -5,7 +5,7 @@ import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { readQuota } from './app-server.mjs';
-import { assess, readSettings, windowLabel } from './quota.mjs';
+import { assess, observeUsage, quotaSummary, readSettings } from './quota.mjs';
 import { key, listFiles, readJson, writeJson } from './storage.mjs';
 
 export async function sample(codexHome, paths, settings, failures = 0, signal) {
@@ -39,9 +39,6 @@ export async function sample(codexHome, paths, settings, failures = 0, signal) {
 }
 
 function notify(decision) {
-  const { limiting } = decision;
-  const message = `${limiting.remaining}% remains in the ${windowLabel(limiting.minutes)} window.`;
-  const action = decision.level === 'warn' ? 'Keep the next step small.' : 'Finish safely and save a handoff.';
   const script = `
     Add-Type -AssemblyName System.Windows.Forms, System.Drawing
     $notice = New-Object System.Windows.Forms.NotifyIcon
@@ -53,7 +50,7 @@ function notify(decision) {
     } finally { $notice.Dispose() }
   `;
   execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-    env: { ...process.env, QUOTA_GUARD_NOTICE: `${message} ${action}` },
+    env: { ...process.env, QUOTA_GUARD_NOTICE: quotaSummary(decision) },
     windowsHide: true,
     timeout: 10_000,
   }, error => {
@@ -76,7 +73,7 @@ function prune(paths, retentionDays, now) {
   }
 }
 
-export async function runMonitor(codexHome, paths, signal) {
+export async function runMonitor(codexHome, paths, signal, onUpdate) {
   if (process.platform !== 'win32') throw new Error('The first background monitor targets Windows.');
   const pipe = `\\\\.\\pipe\\codex-quota-guard-${key(paths.root.toLowerCase()).slice(0, 32)}`;
   // The pipe is a process lock. It never accepts commands or returns account data.
@@ -91,6 +88,7 @@ export async function runMonitor(codexHome, paths, signal) {
   let notification;
   let failures = 0;
   let nextPrune = 0;
+  const history = [];
   try {
     let delay = 0;
     while (!signal.aborted) {
@@ -98,18 +96,22 @@ export async function runMonitor(codexHome, paths, signal) {
       try {
         const settings = readSettings(paths.settings);
         const update = await sample(codexHome, paths, settings, failures, signal);
+        observeUsage(history, update.status);
         writeJson(paths.status, update.status);
         delay = update.delay;
         failures = update.status.state === 'ok' ? 0 : failures + 1;
         const { decision, status } = update;
+        let alert = false;
         if (decision?.level === 'normal') notification = undefined;
         if (decision && decision.level !== 'normal' && settings.notifications) {
           const id = key(status.accountKey, decision.level, decision.limiting.resetsAt, decision.limiting.minutes);
           if (id !== notification) {
-            notify(decision);
+            alert = true;
             notification = id;
           }
         }
+        if (onUpdate) onUpdate(status, decision, alert);
+        else if (alert) notify(decision);
         if (status.sampledAt >= nextPrune) {
           prune(paths, settings.retentionDays, status.sampledAt);
           nextPrune = status.sampledAt + 86_400_000;

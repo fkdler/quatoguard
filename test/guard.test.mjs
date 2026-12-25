@@ -1,16 +1,76 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { defaults, assess } from '../src/quota.mjs';
+import { defaults, assess, advisory, observeUsage, quotaSummary } from '../src/quota.mjs';
+import { handleHook } from '../src/hooks.mjs';
 import { runMonitor, sample } from '../src/monitor.mjs';
 import { readJson, statePaths, writeJson } from '../src/storage.mjs';
 
 const entry = fileURLToPath(new URL('../src/cli.mjs', import.meta.url));
+
+const baseTime = Date.UTC(2026, 11, 25, 14, 0);
+function snapshot(minutes, remaining, accountKey = 'account', reset = baseTime + 3_600_000) {
+  const sampledAt = baseTime + minutes * 60_000;
+  return {
+    state: 'ok', accountKey, plan: 'plus', sampledAt, validUntil: sampledAt + 8 * 60_000,
+    buckets: [{ id: 'codex', windows: [
+      { minutes: 300, remaining, resetsAt: reset },
+      { minutes: 10080, remaining: 65, resetsAt: baseTime + 86_400_000 },
+    ] }],
+  };
+}
+
+test('quota context reports both windows and distinguishes facts from optional checkpoints', () => {
+  const status = snapshot(0, 8);
+  const decision = assess(status, defaults, baseTime);
+  const summary = quotaSummary(decision);
+  assert.match(summary, /plus.*14:00:00.*5-hour window: 8%.*15:00:00.*weekly window: 65%.*2026-12-26/);
+  assert.equal(advisory(decision, 'UserPromptSubmit'), summary + ' Recent usage trend unknown.');
+  assert.match(advisory(decision, 'PostToolUse'), /If you pause/);
+  const afterReset = assess({ ...status, validUntil: baseTime + 4_000_000 }, defaults, baseTime + 3_600_001);
+  assert.doesNotMatch(quotaSummary(afterReset), /5-hour/);
+  assert.equal(afterReset.level, 'normal');
+});
+
+test('account trends need continuous comparable samples and never forecast a deadline', () => {
+  const history = [];
+  const initial = snapshot(0, 16);
+  const second = snapshot(6, 13);
+  const third = snapshot(12, 10);
+  for (const reading of [initial, second, third]) observeUsage(history, reading);
+  assert.equal(second.buckets[0].windows[0].trend, undefined);
+  const text = advisory(assess(third, defaults, third.sampledAt), 'PostToolUse');
+  assert.match(text, /Account-wide.*5-hour: down 6 percentage points over ~12 min/);
+  for (const next of [snapshot(13, 8, 'other'), snapshot(13, 8, 'account', baseTime + 7_200_000),
+    snapshot(21, 8), snapshot(13, 20), snapshot(13, 8, null)]) {
+    observeUsage([...history], next);
+    assert.equal(next.buckets[0].windows[0].trend, undefined);
+  }
+  observeUsage(history, { state: 'error' });
+  assert.equal(history.length, 0);
+});
+
+test('a single turn sees fresh critical milestones without repeated stop instructions', t => {
+  const { paths } = sandbox(t);
+  const input = { hook_event_name: 'PostToolUse', session_id: 'session', turn_id: 'long-task' };
+  for (const remaining of [20, 10, 5, 3, 1, 0]) {
+    writeJson(paths.status, snapshot(0, remaining));
+    const output = handleHook(paths, input, baseTime);
+    const message = output.hookSpecificOutput.additionalContext;
+    assert.match(message, new RegExp(`window: ${remaining}% remaining`));
+    assert.doesNotMatch(message, /\b(stop|end this turn|defer|finish|avoid new|final reply)\b/i);
+    assert.equal(handleHook(paths, input, baseTime), undefined);
+  }
+  const next = handleHook(paths, { ...input, turn_id: 'continue', hook_event_name: 'UserPromptSubmit' }, baseTime);
+  assert.doesNotMatch(next.hookSpecificOutput.additionalContext, /pause|checkpoint|stop|end this turn/i);
+});
 
 function sandbox(t) {
   const home = mkdtempSync(join(tmpdir(), 'quota guard test '));
@@ -49,9 +109,12 @@ test('reads only account RPCs and recognizes a Pro weekly window in the primary 
   const update = await sample(home, paths, { ...defaults, codexExecutable: fake });
   assert.equal(update.status.state, 'ok');
   assert.equal(update.status.plan, 'pro');
-  assert.equal(update.decision.level, 'wrap-up');
+  assert.equal(update.decision.level, 'low');
   assert.equal(update.decision.limiting.minutes, 10080);
   assert.equal(update.decision.limiting.resetsAt, reset * 1000);
+  const notice = advisory(update.decision, 'UserPromptSubmit');
+  assert.match(notice, /pro.*weekly window: 8%/);
+  assert.doesNotMatch(notice, /5-hour|another-model|checkpoint/i);
   assert.doesNotMatch(JSON.stringify(update), /private@example/);
   assert.equal(readJson(paths.status), null);
 });
@@ -105,15 +168,24 @@ test('hook installation is idempotent and uninstall preserves other hooks', t =>
   assert.deepEqual(readJson(file), original);
 });
 
-test('Windows monitor publishes a sample and excludes a second instance', { skip: process.platform !== 'win32' }, async t => {
+test('Windows monitor publishes an advisory to the hook and excludes a second instance', { skip: process.platform !== 'win32' }, async t => {
   const { home, paths } = sandbox(t);
-  const fake = join(home, 'unsigned-app-server.js');
+  const fake = join(home, 'test-app-server.js');
   writeFileSync(fake, `
     const { createInterface } = require('node:readline');
     createInterface({ input: process.stdin }).on('line', line => {
       const { id, method } = JSON.parse(line);
       if (method === 'initialized') return;
-      console.log(JSON.stringify({ id, result: method === 'initialize' ? {} : { account: null } }));
+      const signedOut = require('node:fs').existsSync('simulate-logout');
+      const result = {
+        initialize: {},
+        'account/read': { account: signedOut ? null : { type: 'chatgpt', planType: 'plus' } },
+        'account/rateLimits/read': { rateLimits: {
+          primary: { usedPercent: 97, windowDurationMins: 300 },
+          secondary: { usedPercent: 40, windowDurationMins: 10080 },
+        } },
+      }[method];
+      console.log(JSON.stringify({ id, result }));
     });
   `);
   writeJson(paths.settings, { codexExecutable: fake, notifications: false });
@@ -128,11 +200,41 @@ test('Windows monitor publishes a sample and excludes a second instance', { skip
       }
       return null;
     })()]);
-    assert.equal(status?.state, 'unavailable');
-    assert.match(status.reason, /Sign in/);
+    assert.equal(status?.state, 'ok');
+    const hook = { hook_event_name: 'UserPromptSubmit', session_id: 'session', turn_id: 'new-question' };
+    const output = JSON.parse(command(home, 'hook', hook)).hookSpecificOutput.additionalContext;
+    assert.match(output, /5-hour window: 3%.*weekly window: 60%/);
+    assert.doesNotMatch(output, /pause|end this turn|stop|checkpoint/i);
     await assert.rejects(runMonitor(home, paths, controller.signal), /already running/);
+    writeFileSync(join(home, 'simulate-logout'), '');
+    const loggedOut = await sample(home, paths, { ...defaults, codexExecutable: fake });
+    assert.equal(loggedOut.status.state, 'unavailable');
+    assert.match(loggedOut.status.reason, /Sign in/);
+    assert.equal(loggedOut.decision, null);
   } finally {
     controller.abort();
     await running;
+  }
+
+  // The tray owns stdin, so its exit must release the worker's single-instance lock.
+  rmSync(join(home, 'simulate-logout'));
+  const child = spawn(process.execPath, [entry, 'run', home, '--tray'], { windowsHide: true });
+  const closed = once(child, 'close');
+  const output = createInterface({ input: child.stdout });
+  const timeout = setTimeout(() => child.kill(), 8000);
+  try {
+    const [line] = await Promise.race([once(output, 'line'), closed]);
+    const update = JSON.parse(line);
+    assert.equal(update.state, 'ok');
+    assert.match(update.windows[0].label, /5 小时剩余 3%/);
+    assert.match(update.windows[1].label, /60%/);
+    assert.equal(update.alert, false);
+    assert.doesNotMatch(line, /accountKey|sessionId|email/);
+    child.stdin.end();
+    assert.equal((await closed)[0], 0);
+  } finally {
+    clearTimeout(timeout);
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await closed;
   }
 });
