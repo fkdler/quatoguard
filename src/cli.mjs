@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { configureHooks } from './configure.mjs';
-import { handleHook, recoveryEvents } from './hooks.mjs';
+import { handleHook, recoveryEvents, wakeMonitor } from './hooks.mjs';
 import { runMonitor, sample } from './monitor.mjs';
 import { assess, readSettings } from './quota.mjs';
 import { readJson, statePaths } from './storage.mjs';
@@ -49,7 +49,11 @@ async function main() {
         data += chunk;
         if (data.length > 2_000_000) return;
       }
-      const output = handleHook(paths, JSON.parse(data));
+      const input = JSON.parse(data);
+      if (input?.session_id && ['UserPromptSubmit', 'PostToolUse'].includes(input.hook_event_name)) {
+        wakeMonitor(paths);
+      }
+      const output = handleHook(paths, input);
       if (output) print(output);
       return;
     }

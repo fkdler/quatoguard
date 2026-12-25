@@ -75,10 +75,9 @@ function prune(paths, retentionDays, now) {
 
 export async function runMonitor(codexHome, paths, signal, onUpdate) {
   if (process.platform !== 'win32') throw new Error('The first background monitor targets Windows.');
-  const pipe = `\\\\.\\pipe\\codex-quota-guard-${key(paths.root.toLowerCase()).slice(0, 32)}`;
   // The pipe is a process lock. It never accepts commands or returns account data.
   const lock = createServer(socket => socket.destroy());
-  lock.listen(pipe);
+  lock.listen(paths.pipe);
   try {
     await once(lock, 'listening');
   } catch (error) {

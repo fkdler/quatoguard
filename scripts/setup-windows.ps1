@@ -16,6 +16,7 @@ try {
     $sha.Dispose()
 }
 $taskName = "Codex Quota Guard $hash"
+$registration = Join-Path $CodexHome 'quota-guard\task.json'
 $trayDir = Join-Path $env:LOCALAPPDATA "Codex Quota Guard\$hash"
 $tray = Join-Path $trayDir 'QuotaGuard.Tray.exe'
 $existing = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
@@ -34,6 +35,7 @@ function Stop-GuardTask {
 if ($Uninstall) {
     & $node $entry uninstall-hooks $CodexHome
     if ($LASTEXITCODE -ne 0) { throw 'Could not remove Quota Guard hooks.' }
+    if (Test-Path -LiteralPath $registration) { Remove-Item -LiteralPath $registration }
     if ($existing) {
         Stop-GuardTask
         Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
@@ -47,13 +49,16 @@ $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $source = Join-Path $PSScriptRoot 'QuotaGuardTray.cs'
 [IO.Directory]::CreateDirectory($trayDir) | Out-Null
 $build = Join-Path $trayDir ('QuotaGuard.' + [Guid]::NewGuid().ToString('N') + '.exe')
-& $compiler /nologo /target:winexe /optimize+ /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Web.Extensions.dll "/out:$build" $source
+& $compiler /nologo /target:winexe /optimize+ /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Management.dll /reference:System.Web.Extensions.dll "/out:$build" $source
 if ($LASTEXITCODE -ne 0) { throw 'Could not build the Windows tray application.' }
 
 # Double trailing backslashes before a closing quote in a Windows argument.
 $arguments = '"{0}" "{1}" "{2}"' -f $node, $entry, ($CodexHome -replace '(\\+)$', '$1$1')
 $action = New-ScheduledTaskAction -Execute $tray -Argument $arguments
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User $user.Name
+$logon = New-ScheduledTaskTrigger -AtLogOn -User $user.Name
+# Cover clients opened without a prompt or a trusted hook. The host exits before
+# launching Node or sampling when there is no local Codex client.
+$check = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)
 $principal = New-ScheduledTaskPrincipal -UserId $user.Name -LogonType Interactive -RunLevel Limited
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero)
 
@@ -61,6 +66,7 @@ $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
 if ($LASTEXITCODE -ne 0) { throw 'Could not configure Quota Guard hooks.' }
 Stop-GuardTask
 Move-Item -LiteralPath $build -Destination $tray -Force
-Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+Register-ScheduledTask -TaskName $taskName -Action $action -Trigger @($logon, $check) -Principal $principal -Settings $settings -Force | Out-Null
+@{ taskName = $taskName } | ConvertTo-Json | Set-Content -LiteralPath $registration -Encoding UTF8
 Start-ScheduledTask -TaskName $taskName
 Write-Output 'Open a new Codex CLI session, review /hooks, and trust the Quota Guard hooks.'

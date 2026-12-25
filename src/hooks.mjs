@@ -1,4 +1,6 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { createConnection } from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { advisory, assess, readSettings } from './quota.mjs';
@@ -6,6 +8,28 @@ import { key, listFiles, readJson, writeJson } from './storage.mjs';
 
 export const events = ['UserPromptSubmit', 'PostToolUse', 'Stop', 'Interrupt', 'SubagentStart', 'SubagentStop'];
 const advisoryEvents = new Set(['UserPromptSubmit', 'PostToolUse']);
+
+// A previously trusted hook can wake the installed task without waiting for its next
+// scheduled check. Never wait for an account RPC or execute commands from hook input.
+export function wakeMonitor(paths) {
+  if (process.platform !== 'win32' || !existsSync(paths.registration)) return;
+  const socket = createConnection(paths.pipe);
+  socket.setTimeout(150, () => socket.destroy());
+  socket.once('connect', () => socket.destroy());
+  socket.once('error', error => {
+    if (error.code !== 'ENOENT') return;
+    try {
+      const name = readJson(paths.registration)?.taskName;
+      if (!/^Codex Quota Guard [A-F0-9]{16}$/.test(name)) return;
+      const scheduler = join(process.env.SystemRoot, 'System32', 'schtasks.exe');
+      // Wait for the scheduler acknowledgement. Codex may clean up a hook's
+      // child processes as soon as the hook returns.
+      execFile(scheduler, ['/Run', '/TN', name], { windowsHide: true, timeout: 500 }, () => {});
+    } catch {
+      // An incomplete installation must never interrupt a user's turn.
+    }
+  });
+}
 
 export function handleHook(paths, input, now = Date.now()) {
   const event = input?.hook_event_name;

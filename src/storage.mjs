@@ -42,6 +42,8 @@ export function statePaths(codexHome) {
     settings: join(root, 'settings.json'),
     status: join(root, 'status.json'),
     activity: join(root, 'activity.json'),
+    registration: join(root, 'task.json'),
+    pipe: `\\\\.\\pipe\\codex-quota-guard-${key(root.toLowerCase()).slice(0, 32)}`,
     events: join(root, 'events'),
     notices: join(root, 'notices'),
   };

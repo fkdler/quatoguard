@@ -3,6 +3,8 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.IO;
+using System.Management;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Web.Script.Serialization;
@@ -36,8 +38,11 @@ internal sealed class QuotaGuardTray : ApplicationContext
     private readonly ConcurrentQueue<string> messages = new ConcurrentQueue<string>();
     private readonly JavaScriptSerializer json = new JavaScriptSerializer();
     private readonly Process worker = new Process();
+    private readonly string pauseFile;
+    private Process client;
     private Reading current;
     private Color color;
+    private bool closing;
 
     [DllImport("user32.dll")]
     private static extern bool DestroyIcon(IntPtr handle);
@@ -69,10 +74,17 @@ internal sealed class QuotaGuardTray : ApplicationContext
 
     private void RefreshStatus()
     {
+        if (client.HasExited) {
+            client.Dispose();
+            client = FindClient(worker.Id, DateTime.MinValue);
+            if (client == null) {
+                ExitThread();
+                return;
+            }
+        }
         if (worker.HasExited) {
             balance.Text = "";
             ShowState(Color.Firebrick, "监控已退出，请检查登录和配置");
-            timer.Stop();
             return;
         }
         string line;
@@ -110,8 +122,53 @@ internal sealed class QuotaGuardTray : ApplicationContext
         return "\"" + trimmed + new string('\\', 2 * (path.Length - trimmed.Length)) + "\"";
     }
 
-    private QuotaGuardTray(string[] args)
+    // Codex installed through npm can put a Node shim between the worker and codex.exe.
+    internal static bool BelongsToWorker(int pid, int workerId, System.Collections.Generic.Dictionary<int, int> parents)
     {
+        if (workerId == 0) return false;
+        for (int depth = 0; depth < parents.Count; depth++) {
+            if (!parents.TryGetValue(pid, out pid)) break;
+            if (pid == workerId) return true;
+        }
+        return false;
+    }
+
+    private static Process FindClient(int workerId, DateTime pausedAt)
+    {
+        int session = Process.GetCurrentProcess().SessionId;
+        var parents = new System.Collections.Generic.Dictionary<int, int>();
+        var clients = new System.Collections.Generic.List<int>();
+        string query = "SELECT ProcessId,ParentProcessId,Name FROM Win32_Process WHERE SessionId=" + session
+            + " AND (Name='codex.exe' OR Name='codex-app-server.exe' OR Name='node.exe')";
+        using (var search = new ManagementObjectSearcher(query))
+        using (var results = search.Get()) {
+            foreach (ManagementObject item in results) {
+                int id = Convert.ToInt32(item["ProcessId"]);
+                parents[id] = Convert.ToInt32(item["ParentProcessId"]);
+                if (!String.Equals((string)item["Name"], "node.exe", StringComparison.OrdinalIgnoreCase)) clients.Add(id);
+            }
+        }
+        foreach (int id in clients) {
+            if (BelongsToWorker(id, workerId, parents)) continue;
+            Process candidate = null;
+            try {
+                candidate = Process.GetProcessById(id);
+                if (candidate.SessionId == session && candidate.StartTime.ToUniversalTime() > pausedAt
+                    && !candidate.HasExited) return candidate;
+            } catch (ArgumentException) {
+                // The process exited between enumeration and opening its handle.
+            } catch (InvalidOperationException) {
+            } catch (System.ComponentModel.Win32Exception) {
+            }
+            if (candidate != null) candidate.Dispose();
+        }
+        return null;
+    }
+
+    private QuotaGuardTray(string[] args, Process active, string pausePath)
+    {
+        client = active;
+        pauseFile = pausePath;
         worker.StartInfo = new ProcessStartInfo {
             FileName = args[0],
             Arguments = QuotePath(args[1]) + " run " + QuotePath(args[2]) + " --tray",
@@ -123,9 +180,11 @@ internal sealed class QuotaGuardTray : ApplicationContext
         worker.BeginOutputReadLine();
         menu.Items.AddRange(new ToolStripItem[] { health, balance, sampled, new ToolStripSeparator() });
         menu.Items.Add("退出监控…", null, (sender, e) => {
-            if (MessageBox.Show("退出后将暂停额度刷新，下次登录时自动启动。", "退出 QuotaGuard？",
-                MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes)
+            if (MessageBox.Show("本次暂停监控。新启动 Codex 后将自动恢复。", "退出 QuotaGuard？",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes) {
+                File.WriteAllText(pauseFile, "");
                 ExitThread();
+            }
         });
         menu.Opening += (sender, e) => RefreshStatus();
         tray.ContextMenuStrip = menu;
@@ -140,15 +199,23 @@ internal sealed class QuotaGuardTray : ApplicationContext
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) {
+        if (disposing && !closing) {
+            closing = true;
             timer.Dispose();
             tray.Visible = false;
             if (tray.Icon != null) tray.Icon.Dispose();
             tray.Dispose();
             menu.Dispose();
-            if (!worker.HasExited) {
-                worker.StandardInput.Close();
-                if (!worker.WaitForExit(3000)) worker.Kill();
+            if (client != null) client.Dispose();
+            try {
+                if (!worker.HasExited) {
+                    worker.StandardInput.Close();
+                    if (!worker.WaitForExit(3000)) worker.Kill();
+                }
+            } catch (InvalidOperationException) {
+                // The worker can finish while the tray is shutting down.
+            } catch (System.ComponentModel.Win32Exception) {
+                if (!worker.HasExited) throw;
             }
             worker.Dispose();
         }
@@ -159,9 +226,13 @@ internal sealed class QuotaGuardTray : ApplicationContext
     private static int Main(string[] args)
     {
         if (args.Length != 3) return 2;
-        Application.EnableVisualStyles();
         try {
-            using (var app = new QuotaGuardTray(args)) Application.Run(app);
+            string pause = Path.Combine(args[2], "quota-guard", "paused");
+            DateTime pausedAt = File.Exists(pause) ? File.GetLastWriteTimeUtc(pause) : DateTime.MinValue;
+            Process active = FindClient(0, pausedAt);
+            if (active == null) return 0;
+            Application.EnableVisualStyles();
+            using (var app = new QuotaGuardTray(args, active, pause)) Application.Run(app);
             return 0;
         } catch (Exception error) {
             MessageBox.Show(error.Message, "Codex Quota Guard", MessageBoxButtons.OK, MessageBoxIcon.Error);
