@@ -135,8 +135,12 @@ export function advisory(decision, event) {
     .map(({ minutes, trend }) => `${windowLabel(minutes)}: down ${trend.drop} percentage points over ~${trend.minutes} min`);
   info.push(changes.length ? `Account-wide changes (may include other sessions): ${changes.join(', ')}.`
     : 'Recent usage trend unknown.');
-  if (event === 'PostToolUse' && ['low', 'critical'].includes(decision.level)) {
-    info.push('For ongoing work, consider the original goal and remaining steps when choosing a recoverable checkpoint. If you pause, note progress, unfinished work and any tasks still running.');
+  if (event === 'PostToolUse') {
+    if (decision.level === 'low') {
+      info.push('[Quota Guard - Low Quota] The user prefers landing at a clean, recoverable checkpoint over risking an abrupt mid-turn cutoff. Based on the remaining quota and usage trend above, decide what small, coherent piece of current work you can safely finish now, and avoid starting new major phases or broad work. In your next user-facing update or reply, briefly mention the remaining quota and your wrap-up plan (what you will finish now vs. leave for later). When you wrap up, summarize completed work, unfinished steps, any running tasks, and how to resume.');
+    } else if (decision.level === 'critical') {
+      info.push('[Quota Guard - Critical Quota] Quota is critically low or exhausted and the session may stop abruptly without a handoff. Unless the user explicitly asked in this turn to push through low quota, stop starting new work or non-essential tool calls, finish only minimal cleanup for a safe state, and end this turn with a clear handoff (remaining quota and reset time, completed work, unfinished steps, any running tasks, and how to resume).');
+    }
   }
   return info.join(' ');
 }

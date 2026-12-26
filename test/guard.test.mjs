@@ -27,13 +27,17 @@ function snapshot(minutes, remaining, accountKey = 'account', reset = baseTime +
   };
 }
 
-test('quota context reports both windows and distinguishes facts from optional checkpoints', () => {
+test('quota context reports both windows and distinguishes facts from tiered wrap-up guidance', () => {
+  const warn = assess(snapshot(0, 18), defaults, baseTime);
+  assert.equal(advisory(warn, 'PostToolUse'), quotaSummary(warn) + ' Recent usage trend unknown.');
   const status = snapshot(0, 8);
   const decision = assess(status, defaults, baseTime);
   const summary = quotaSummary(decision);
   assert.match(summary, /plus.*14:00:00.*5-hour window: 8%.*15:00:00.*weekly window: 65%.*2026-12-26/);
   assert.equal(advisory(decision, 'UserPromptSubmit'), summary + ' Recent usage trend unknown.');
-  assert.match(advisory(decision, 'PostToolUse'), /If you pause/);
+  assert.match(advisory(decision, 'PostToolUse'), /\[Quota Guard - Low Quota\].*recoverable checkpoint.*wrap-up plan/i);
+  const critical = assess(snapshot(0, 4), defaults, baseTime);
+  assert.match(advisory(critical, 'PostToolUse'), /\[Quota Guard - Critical Quota\].*Unless the user explicitly asked.*end this turn with a clear handoff/i);
   const afterReset = assess({ ...status, validUntil: baseTime + 4_000_000 }, defaults, baseTime + 3_600_001);
   assert.doesNotMatch(quotaSummary(afterReset), /5-hour/);
   assert.equal(afterReset.level, 'normal');
@@ -57,7 +61,7 @@ test('account trends need continuous comparable samples and never forecast a dea
   assert.equal(history.length, 0);
 });
 
-test('a single turn sees fresh critical milestones without repeated stop instructions', t => {
+test('a single turn escalates from low to critical milestones without swallowing PostToolUse guidance', t => {
   const { paths } = sandbox(t);
   const input = { hook_event_name: 'PostToolUse', session_id: 'session', turn_id: 'long-task' };
   for (const remaining of [20, 10, 5, 3, 1, 0]) {
@@ -65,11 +69,38 @@ test('a single turn sees fresh critical milestones without repeated stop instruc
     const output = handleHook(paths, input, baseTime);
     const message = output.hookSpecificOutput.additionalContext;
     assert.match(message, new RegExp(`window: ${remaining}% remaining`));
-    assert.doesNotMatch(message, /\b(stop|end this turn|defer|finish|avoid new|final reply)\b/i);
+    if (remaining === 20) assert.doesNotMatch(message, /Quota Guard -|wrap-up|handoff/i);
+    if (remaining === 10) {
+      assert.match(message, /\[Quota Guard - Low Quota\]/);
+      assert.match(message, /user-facing update or reply/i);
+      assert.doesNotMatch(message, /end this turn/i);
+    }
+    if (remaining <= 5) assert.match(message, /\[Quota Guard - Critical Quota\]/);
     assert.equal(handleHook(paths, input, baseTime), undefined);
+    if (remaining === 5) {
+      writeJson(paths.status, snapshot(0, 4));
+      assert.equal(handleHook(paths, input, baseTime), undefined);
+    }
+    if (remaining === 3) {
+      writeJson(paths.status, snapshot(0, 2));
+      assert.equal(handleHook(paths, input, baseTime), undefined);
+    }
   }
-  const next = handleHook(paths, { ...input, turn_id: 'continue', hook_event_name: 'UserPromptSubmit' }, baseTime);
-  assert.doesNotMatch(next.hookSpecificOutput.additionalContext, /pause|checkpoint|stop|end this turn/i);
+  // A turn starting in warn deduplicates identical facts-only notices across events.
+  writeJson(paths.status, snapshot(0, 18));
+  const warnStart = handleHook(paths, { ...input, turn_id: 'warn-turn', hook_event_name: 'UserPromptSubmit' }, baseTime);
+  assert.match(warnStart.hookSpecificOutput.additionalContext, /18% remaining/);
+  assert.equal(handleHook(paths, { ...input, turn_id: 'warn-turn', hook_event_name: 'PostToolUse' }, baseTime), undefined);
+
+  // A turn starting in low or critical keeps UserPromptSubmit concise and still delivers PostToolUse guidance.
+  for (const [turnId, remaining, label] of [['low-turn', 8, 'Low Quota'], ['critical-turn', 4, 'Critical Quota']]) {
+    writeJson(paths.status, snapshot(0, remaining));
+    const promptNotice = handleHook(paths, { ...input, turn_id: turnId, hook_event_name: 'UserPromptSubmit' }, baseTime);
+    assert.doesNotMatch(promptNotice.hookSpecificOutput.additionalContext, /pause|checkpoint|stop|end this turn|wrap-up|handoff/i);
+    const toolNotice = handleHook(paths, { ...input, turn_id: turnId, hook_event_name: 'PostToolUse' }, baseTime);
+    assert.match(toolNotice.hookSpecificOutput.additionalContext, new RegExp(`\\[Quota Guard - ${label}\\]`));
+    assert.equal(handleHook(paths, { ...input, turn_id: turnId, hook_event_name: 'PostToolUse' }, baseTime), undefined);
+  }
 });
 
 function sandbox(t) {
@@ -110,6 +141,7 @@ test('reads only account RPCs and recognizes a Pro weekly window in the primary 
   assert.equal(update.status.state, 'ok');
   assert.equal(update.status.plan, 'pro');
   assert.equal(update.decision.level, 'low');
+  assert.equal(update.delay, defaults.nearLimitSeconds);
   assert.equal(update.decision.limiting.minutes, 10080);
   assert.equal(update.decision.limiting.resetsAt, reset * 1000);
   const notice = advisory(update.decision, 'UserPromptSubmit');
@@ -117,6 +149,32 @@ test('reads only account RPCs and recognizes a Pro weekly window in the primary 
   assert.doesNotMatch(notice, /5-hour|another-model|checkpoint/i);
   assert.doesNotMatch(JSON.stringify(update), /private@example/);
   assert.equal(readJson(paths.status), null);
+});
+
+test('critical level shortens polling interval without dropping below 15 seconds', async t => {
+  const { home, paths } = sandbox(t);
+  const fake = join(home, 'fake-critical-app-server.js');
+  const reset = Math.floor(Date.now() / 1000) + 3600;
+  writeFileSync(fake, `
+    const { createInterface } = require('node:readline');
+    createInterface({ input: process.stdin }).on('line', line => {
+      const { id, method } = JSON.parse(line);
+      if (method === 'initialized') return;
+      const result = {
+        initialize: {},
+        'account/read': { account: { type: 'chatgpt', planType: 'plus' } },
+        'account/rateLimits/read': { rateLimits: {
+          primary: { usedPercent: 96, windowDurationMins: 300, resetsAt: ${reset} },
+        } },
+      }[method];
+      console.log(JSON.stringify({ id, result }));
+    });
+  `);
+  const update = await sample(home, paths, { ...defaults, codexExecutable: fake });
+  assert.equal(update.decision.level, 'critical');
+  assert.equal(update.delay, 22);
+  const floor = await sample(home, paths, { ...defaults, nearLimitSeconds: 20, codexExecutable: fake });
+  assert.equal(floor.delay, 15);
 });
 
 test('hook delivery is quiet at 25%, advises once at 8%, and keeps independent records at 0%', t => {

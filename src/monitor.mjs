@@ -24,6 +24,8 @@ export async function sample(codexHome, paths, settings, failures = 0, signal) {
   let delay = interval;
   if (status.state !== 'ok') {
     delay = Math.max(interval, Math.min(900, 90 * 2 ** Math.min(failures, 4)));
+  } else if (decision && decision.level === 'critical') {
+    delay = Math.min(interval, Math.max(15, Math.floor(settings.nearLimitSeconds / 2)));
   } else if (decision && decision.level !== 'normal') {
     delay = Math.min(interval, settings.nearLimitSeconds);
   }
