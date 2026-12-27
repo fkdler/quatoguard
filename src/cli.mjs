@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { configureHooks } from './configure.mjs';
 import { handleHook, recoveryEvents, wakeMonitor } from './hooks.mjs';
 import { runMonitor, sample } from './monitor.mjs';
-import { assess, readSettings } from './quota.mjs';
+import { alertDecision, assess, muteId, readSettings } from './quota.mjs';
 import { readJson, statePaths } from './storage.mjs';
 
 const [command, explicitHome, sessionId] = process.argv.slice(2);
@@ -65,8 +65,11 @@ async function main() {
     }
     case 'status': {
       const status = readJson(paths.status);
-      const decision = assess(status, readSettings(paths.settings));
-      print(status ? { ...status, freshness: Date.now() < status.validUntil ? 'current' : 'expired', decision }
+      const settings = readSettings(paths.settings);
+      const decision = assess(status, settings);
+      const eligible = alertDecision(decision, settings, status?.accountKey, paths.mute);
+      const muted = Boolean(decision && eligible?.windows.length !== decision.windows.length);
+      print(status ? { ...status, freshness: Date.now() < status.validUntil ? 'current' : 'expired', decision, muted, eligible }
         : { state: 'unavailable', reason: 'The background monitor has not saved an account sample yet.' });
       return;
     }
@@ -111,15 +114,30 @@ async function main() {
   }
 }
 
-function sendTrayUpdate(status, decision, alert) {
-  const windows = (decision?.windows ?? []).map(window => {
-    const name = window.minutes === 300 ? '5 小时' : window.minutes === 10080 ? '本周'
-      : window.minutes ? `${window.minutes} 分钟` : '共享额度';
-    return { label: `${name}剩余 ${window.remaining}%`, reset: window.resetsAt };
-  });
+function windowDisplayName(minutes) {
+  return minutes === 300 ? '5 小时' : minutes === 10080 ? '本周'
+    : minutes ? `${minutes} 分钟` : '共享额度';
+}
+
+function sendTrayUpdate(status, decision, alert, settings, eligible) {
+  const windows = (decision?.windows ?? []).map(window => ({
+    label: `${windowDisplayName(window.minutes)}剩余 ${window.remaining}%`,
+    reset: window.resetsAt,
+    muteId: muteId(status.accountKey, window),
+    name: windowDisplayName(window.minutes),
+  }));
+  const target = eligible?.limiting;
+  const limiting = target ? {
+    label: windowDisplayName(target.minutes),
+    remaining: target.remaining,
+    reset: target.resetsAt,
+  } : null;
   process.stdout.write(JSON.stringify({
     state: status.state, sampledAt: status.sampledAt, validUntil: status.validUntil,
-    level: decision?.level, windows, alert,
+    level: eligible?.level ?? 'normal', windows, alert,
+    muteId: target ? muteId(status.accountKey, target) : null,
+    limiting,
+    wrapUp: settings.wrapUpRemaining,
   }) + '\n');
 }
 

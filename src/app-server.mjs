@@ -78,7 +78,7 @@ export async function readQuota({ codexHome, executable = null, timeout = 15_000
 
   try {
     const server = await request('initialize', {
-      clientInfo: { name: 'codex-quota-guard', version: '0.1.0' },
+      clientInfo: { name: 'codex-quota-guard', version: '0.2.0' },
     });
     child.stdin.write('{"method":"initialized"}\n');
     const result = await request('account/read', { refreshToken: false });

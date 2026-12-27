@@ -1,4 +1,4 @@
-import { readJson } from './storage.mjs';
+import { key, readJson } from './storage.mjs';
 
 export const defaults = {
   warnRemaining: 20,
@@ -104,6 +104,10 @@ export function assess(status, settings, now = Date.now()) {
   if (status?.state !== 'ok' || !Number.isFinite(status.validUntil) || !Number.isFinite(status.sampledAt)
     || now >= status.validUntil || now < status.sampledAt) return null;
   const windows = sharedWindows(status).filter(window => window.resetsAt === null || now < window.resetsAt);
+  return evaluateWindows(windows, settings, status);
+}
+
+function evaluateWindows(windows, settings, status) {
   const limiting = windows.reduce((lowest, window) => !lowest || window.remaining < lowest.remaining ? window : lowest, null);
   if (!limiting) return null;
   const remaining = limiting.remaining;
@@ -118,6 +122,30 @@ export function windowLabel(minutes) {
   if (minutes === 300) return '5-hour';
   if (minutes === 10080) return 'weekly';
   return minutes ? `${minutes}-minute` : 'unspecified';
+}
+
+export function muteId(accountKey, window) {
+  if (!accountKey || !window?.resetsAt || !window.minutes) return null;
+  return key('mute-window', accountKey, window.minutes, window.resetsAt);
+}
+
+export function isMuted(mute, accountKey, window) {
+  const id = muteId(accountKey, window);
+  return Boolean(id && (mute?.id === id || mute?.windows?.[id] === window.resetsAt));
+}
+
+export function alertDecision(decision, settings, accountKey, mutePath) {
+  if (!decision) return null;
+  let mute;
+  try {
+    mute = readJson(mutePath);
+  } catch {
+    // An unreadable preference must not suppress quota warnings.
+    return decision;
+  }
+  if (!mute) return decision;
+  const eligible = decision.windows.filter(window => !isMuted(mute, accountKey, window));
+  return evaluateWindows(eligible, settings, decision);
 }
 
 export function quotaSummary(decision) {
@@ -137,9 +165,9 @@ export function advisory(decision, event) {
     : 'Recent usage trend unknown.');
   if (event === 'PostToolUse') {
     if (decision.level === 'low') {
-      info.push('[Quota Guard - Low Quota] The user prefers landing at a clean, recoverable checkpoint over risking an abrupt mid-turn cutoff. Based on the remaining quota and usage trend above, decide what small, coherent piece of current work you can safely finish now, and avoid starting new major phases or broad work. In your next user-facing update or reply, briefly mention the remaining quota and your wrap-up plan (what you will finish now vs. leave for later). When you wrap up, summarize completed work, unfinished steps, any running tasks, and how to resume.');
+      info.push('[Quota Guard - Low Quota] Consider the remaining work, reset time and usage trend when choosing a recoverable checkpoint. For longer tasks, a brief progress update can help the user resume if interrupted.');
     } else if (decision.level === 'critical') {
-      info.push('[Quota Guard - Critical Quota] Quota is critically low or exhausted and the session may stop abruptly without a handoff. Unless the user explicitly asked in this turn to push through low quota, stop starting new work or non-essential tool calls, finish only minimal cleanup for a safe state, and end this turn with a clear handoff (remaining quota and reset time, completed work, unfinished steps, any running tasks, and how to resume).');
+      info.push('[Quota Guard - Critical Quota] An interruption may be imminent. Prioritize a recoverable checkpoint. Use the original goal, remaining steps and reset time to decide whether to continue or pause. If pausing, summarize progress, unfinished work, running tasks and how to resume.');
     }
   }
   return info.join(' ');

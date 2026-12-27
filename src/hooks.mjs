@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { createConnection } from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { advisory, assess, readSettings } from './quota.mjs';
+import { advisory, alertDecision, assess, readSettings } from './quota.mjs';
 import { key, listFiles, readJson, writeJson } from './storage.mjs';
 
 export const events = ['UserPromptSubmit', 'PostToolUse', 'Stop', 'Interrupt', 'SubagentStart', 'SubagentStop'];
@@ -52,7 +52,8 @@ export function handleHook(paths, input, now = Date.now()) {
   if (!turnId || !advisoryEvents.has(event) || record.agentId) return;
 
   const status = readJson(paths.status);
-  const decision = assess(status, readSettings(paths.settings), now);
+  const settings = readSettings(paths.settings);
+  const decision = alertDecision(assess(status, settings, now), settings, status?.accountKey, paths.mute);
   if (!decision || decision.level === 'normal') return;
   const { level, limiting } = decision;
   // A long turn can pass several useful checkpoints within the same critical band.

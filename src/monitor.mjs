@@ -5,7 +5,7 @@ import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { readQuota } from './app-server.mjs';
-import { assess, observeUsage, quotaSummary, readSettings } from './quota.mjs';
+import { alertDecision, assess, observeUsage, quotaSummary, readSettings } from './quota.mjs';
 import { key, listFiles, readJson, writeJson } from './storage.mjs';
 
 export async function sample(codexHome, paths, settings, failures = 0, signal) {
@@ -103,16 +103,17 @@ export async function runMonitor(codexHome, paths, signal, onUpdate) {
         failures = update.status.state === 'ok' ? 0 : failures + 1;
         const { decision, status } = update;
         let alert = false;
-        if (decision?.level === 'normal') notification = undefined;
-        if (decision && decision.level !== 'normal' && settings.notifications) {
-          const id = key(status.accountKey, decision.level, decision.limiting.resetsAt, decision.limiting.minutes);
+        const eligible = alertDecision(decision, settings, status.accountKey, paths.mute);
+        if (!eligible || eligible.level === 'normal') notification = undefined;
+        else if (settings.notifications) {
+          const id = key(status.accountKey, eligible.level, eligible.limiting.resetsAt, eligible.limiting.minutes);
           if (id !== notification) {
             alert = true;
             notification = id;
           }
         }
-        if (onUpdate) onUpdate(status, decision, alert);
-        else if (alert) notify(decision);
+        if (onUpdate) onUpdate(status, decision, alert, settings, eligible);
+        else if (alert) notify(eligible);
         if (status.sampledAt >= nextPrune) {
           prune(paths, settings.retentionDays, status.sampledAt);
           nextPrune = status.sampledAt + 86_400_000;

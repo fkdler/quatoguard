@@ -8,7 +8,7 @@ import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { defaults, assess, advisory, observeUsage, quotaSummary } from '../src/quota.mjs';
+import { defaults, assess, advisory, isMuted, muteId, observeUsage, quotaSummary } from '../src/quota.mjs';
 import { handleHook } from '../src/hooks.mjs';
 import { runMonitor, sample } from '../src/monitor.mjs';
 import { readJson, statePaths, writeJson } from '../src/storage.mjs';
@@ -35,9 +35,9 @@ test('quota context reports both windows and distinguishes facts from tiered wra
   const summary = quotaSummary(decision);
   assert.match(summary, /plus.*14:00:00.*5-hour window: 8%.*15:00:00.*weekly window: 65%.*2026-12-26/);
   assert.equal(advisory(decision, 'UserPromptSubmit'), summary + ' Recent usage trend unknown.');
-  assert.match(advisory(decision, 'PostToolUse'), /\[Quota Guard - Low Quota\].*recoverable checkpoint.*wrap-up plan/i);
+  assert.match(advisory(decision, 'PostToolUse'), /\[Quota Guard - Low Quota\].*recoverable checkpoint.*progress update/i);
   const critical = assess(snapshot(0, 4), defaults, baseTime);
-  assert.match(advisory(critical, 'PostToolUse'), /\[Quota Guard - Critical Quota\].*Unless the user explicitly asked.*end this turn with a clear handoff/i);
+  assert.match(advisory(critical, 'PostToolUse'), /\[Quota Guard - Critical Quota\].*recoverable checkpoint.*decide whether to continue or pause/i);
   const afterReset = assess({ ...status, validUntil: baseTime + 4_000_000 }, defaults, baseTime + 3_600_001);
   assert.doesNotMatch(quotaSummary(afterReset), /5-hour/);
   assert.equal(afterReset.level, 'normal');
@@ -69,10 +69,11 @@ test('a single turn escalates from low to critical milestones without swallowing
     const output = handleHook(paths, input, baseTime);
     const message = output.hookSpecificOutput.additionalContext;
     assert.match(message, new RegExp(`window: ${remaining}% remaining`));
+    assert.doesNotMatch(message, /end this turn|stop starting|unless the user|the user prefers/i);
     if (remaining === 20) assert.doesNotMatch(message, /Quota Guard -|wrap-up|handoff/i);
     if (remaining === 10) {
       assert.match(message, /\[Quota Guard - Low Quota\]/);
-      assert.match(message, /user-facing update or reply/i);
+      assert.match(message, /progress update/i);
       assert.doesNotMatch(message, /end this turn/i);
     }
     if (remaining <= 5) assert.match(message, /\[Quota Guard - Critical Quota\]/);
@@ -101,6 +102,75 @@ test('a single turn escalates from low to critical milestones without swallowing
     assert.match(toolNotice.hookSpecificOutput.additionalContext, new RegExp(`\\[Quota Guard - ${label}\\]`));
     assert.equal(handleHook(paths, { ...input, turn_id: turnId, hook_event_name: 'PostToolUse' }, baseTime), undefined);
   }
+});
+
+test('window mute silences advisories until reset, unmute, account switch, or another window limits', t => {
+  const { paths } = sandbox(t);
+  const low = snapshot(0, 10);
+  const lowDecision = assess(low, defaults, baseTime);
+  const id = muteId(low.accountKey, lowDecision.limiting);
+  writeJson(paths.status, low);
+  writeJson(paths.mute, { id, mutedAt: baseTime });
+  assert.equal(isMuted(readJson(paths.mute), low.accountKey, lowDecision.limiting), true);
+
+  const promptInput = { hook_event_name: 'UserPromptSubmit', session_id: 'session', turn_id: 'muted-turn' };
+  const toolInput = { hook_event_name: 'PostToolUse', session_id: 'session', turn_id: 'muted-turn' };
+  assert.equal(handleHook(paths, promptInput, baseTime), undefined);
+  assert.equal(handleHook(paths, toolInput, baseTime), undefined);
+  // Activity and recovery events still record while muted.
+  assert.equal(readJson(paths.activity).at, baseTime);
+
+  // Unmuting delivers immediately because muted calls did not consume notice dedupe slots.
+  rmSync(paths.mute);
+  assert.match(handleHook(paths, toolInput, baseTime).hookSpecificOutput.additionalContext, /\[Quota Guard - Low Quota\]/);
+
+  // Re-mute for this 5-hour window, then verify reset / account switch / weekly limiting all bypass it.
+  writeJson(paths.mute, { id, mutedAt: baseTime });
+  writeJson(paths.status, snapshot(0, 4, 'account', baseTime + 7_200_000));
+  assert.match(handleHook(paths, { ...toolInput, turn_id: 'after-reset' }, baseTime).hookSpecificOutput.additionalContext, /4% remaining/);
+
+  writeJson(paths.status, snapshot(0, 4, 'other-account'));
+  assert.match(handleHook(paths, { ...toolInput, turn_id: 'other-account' }, baseTime).hookSpecificOutput.additionalContext, /4% remaining/);
+
+  const weeklyLimited = snapshot(0, 40);
+  weeklyLimited.buckets[0].windows[1].remaining = 8;
+  writeJson(paths.status, weeklyLimited);
+  assert.match(handleHook(paths, { ...toolInput, turn_id: 'weekly-limited' }, baseTime).hookSpecificOutput.additionalContext, /weekly window: 8% remaining/);
+});
+
+test('muted windows cannot hide other low or tied windows', t => {
+  const { paths } = sandbox(t);
+  const status = snapshot(0, 3);
+  const [short, weekly] = status.buckets[0].windows;
+  const windows = { [muteId(status.accountKey, short)]: short.resetsAt };
+  writeJson(paths.mute, { windows });
+  const input = { hook_event_name: 'PostToolUse', session_id: 's' };
+  for (const remaining of [4, 3, 2, 8, 18]) {
+    weekly.remaining = remaining;
+    writeJson(paths.status, status);
+    const output = handleHook(paths, { ...input, turn_id: String(remaining) }, baseTime);
+    const message = output.hookSpecificOutput.additionalContext;
+    assert.match(message, /weekly window/);
+    assert.doesNotMatch(message, /5-hour/);
+    assert.equal(message.includes('Critical Quota'), remaining <= 5);
+  }
+  windows[muteId(status.accountKey, weekly)] = weekly.resetsAt;
+  writeJson(paths.mute, { windows });
+  assert.equal(handleHook(paths, { ...input, turn_id: 'both' }, baseTime), undefined);
+});
+
+test('missing identity or reset and broken preferences leave reminders enabled', t => {
+  const { home, paths } = sandbox(t);
+  const status = snapshot(0, 2, 'account', null);
+  assert.equal(muteId('account', status.buckets[0].windows[0]), null);
+  assert.equal(muteId(null, status.buckets[0].windows[1]), null);
+  status.sampledAt = Date.now();
+  status.validUntil = status.sampledAt + 60000;
+  writeJson(paths.status, status);
+  writeFileSync(paths.mute, '{');
+  assert.equal(JSON.parse(command(home, 'status')).muted, false);
+  const input = { hook_event_name: 'PostToolUse', session_id: 's', turn_id: 'damaged' };
+  assert.match(command(home, 'hook', input), /Critical Quota/);
 });
 
 function sandbox(t) {
@@ -237,9 +307,9 @@ test('Windows monitor publishes an advisory to the hook and excludes a second in
       const signedOut = require('node:fs').existsSync('simulate-logout');
       const result = {
         initialize: {},
-        'account/read': { account: signedOut ? null : { type: 'chatgpt', planType: 'plus' } },
+        'account/read': { account: signedOut ? null : { type: 'chatgpt', planType: 'plus', email: 'fixture@example.test' } },
         'account/rateLimits/read': { rateLimits: {
-          primary: { usedPercent: 97, windowDurationMins: 300 },
+          primary: { usedPercent: 97, windowDurationMins: 300, resetsAt: 2100000000 },
           secondary: { usedPercent: 40, windowDurationMins: 10080 },
         } },
       }[method];
@@ -287,6 +357,10 @@ test('Windows monitor publishes an advisory to the hook and excludes a second in
     assert.match(update.windows[0].label, /5 小时剩余 3%/);
     assert.match(update.windows[1].label, /60%/);
     assert.equal(update.alert, false);
+    assert.match(update.muteId, /^[a-f0-9]{64}$/);
+    assert.equal(update.windows[0].name, '5 小时');
+    assert.equal(update.limiting.remaining, 3);
+    assert.equal(update.wrapUp, defaults.wrapUpRemaining);
     assert.doesNotMatch(line, /accountKey|sessionId|email/);
     child.stdin.end();
     assert.equal((await closed)[0], 0);
@@ -294,5 +368,26 @@ test('Windows monitor publishes an advisory to the hook and excludes a second in
     clearTimeout(timeout);
     if (child.exitCode === null && child.signalCode === null) child.kill();
     await closed;
+  }
+
+  // Muting the active window also suppresses monitor alerts even when notifications are enabled.
+  writeJson(paths.settings, { codexExecutable: fake, notifications: true });
+  const initialStatus = readJson(paths.status);
+  const initialDecision = assess(initialStatus, defaults, initialStatus.sampledAt);
+  writeJson(paths.mute, { id: muteId(initialStatus.accountKey, initialDecision.limiting), mutedAt: Date.now() });
+  const mutedChild = spawn(process.execPath, [entry, 'run', home, '--tray'], { windowsHide: true });
+  const mutedClosed = once(mutedChild, 'close');
+  const mutedOutput = createInterface({ input: mutedChild.stdout });
+  const mutedTimeout = setTimeout(() => mutedChild.kill(), 8000);
+  try {
+    const [line] = await Promise.race([once(mutedOutput, 'line'), mutedClosed]);
+    const update = JSON.parse(line);
+    assert.equal(update.alert, false);
+    mutedChild.stdin.end();
+    assert.equal((await mutedClosed)[0], 0);
+  } finally {
+    clearTimeout(mutedTimeout);
+    if (mutedChild.exitCode === null && mutedChild.signalCode === null) mutedChild.kill();
+    await mutedClosed;
   }
 });
