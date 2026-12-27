@@ -64,12 +64,15 @@ async function main() {
       return;
     }
     case 'status': {
+      const now = Date.now();
       const status = readJson(paths.status);
       const settings = readSettings(paths.settings);
-      const decision = assess(status, settings);
-      const eligible = alertDecision(decision, settings, status?.accountKey, paths.mute);
-      const muted = Boolean(decision && eligible?.windows.length !== decision.windows.length);
-      print(status ? { ...status, freshness: Date.now() < status.validUntil ? 'current' : 'expired', decision, muted, eligible }
+      const decision = assess(status, settings, now);
+      const eligibleAlerts = alertDecision(decision, settings, status?.accountKey, paths.mute, now, 'desktop');
+      const eligibleHooks = alertDecision(decision, settings, status?.accountKey, paths.mute, now, 'hook');
+      const muted = Boolean(decision && eligibleAlerts?.windows.length !== decision.windows.length);
+      const paused = Boolean(decision && eligibleHooks?.windows.length !== decision.windows.length);
+      print(status ? { ...status, freshness: now < status.validUntil ? 'current' : 'expired', decision, muted, paused, eligible: eligibleAlerts }
         : { state: 'unavailable', reason: 'The background monitor has not saved an account sample yet.' });
       return;
     }

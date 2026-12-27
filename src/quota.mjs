@@ -124,17 +124,42 @@ export function windowLabel(minutes) {
   return minutes ? `${minutes}-minute` : 'unspecified';
 }
 
+const RESET_DRIFT_MS = 120_000;
+
 export function muteId(accountKey, window) {
   if (!accountKey || !window?.resetsAt || !window.minutes) return null;
-  return key('mute-window', accountKey, window.minutes, window.resetsAt);
+  return key('mute-window', accountKey, window.minutes, Math.round(window.resetsAt / 60_000));
 }
 
-export function isMuted(mute, accountKey, window) {
+function isRuleActive(entry, window, now) {
+  if (typeof entry === 'number') {
+    return now < entry && Math.abs(entry - window.resetsAt) <= RESET_DRIFT_MS;
+  }
+  if (!entry || typeof entry !== 'object') return false;
+  if (!Number.isFinite(entry.until) || now >= entry.until) return false;
+  if (Number.isFinite(entry.reset) && Math.abs(entry.reset - window.resetsAt) > RESET_DRIFT_MS) return false;
+  return true;
+}
+
+export function isGuardPaused(mute, accountKey, window, now = Date.now()) {
   const id = muteId(accountKey, window);
-  return Boolean(id && (mute?.id === id || mute?.windows?.[id] === window.resetsAt));
+  if (!id || !mute) return false;
+  if (mute.id === id) return now < window.resetsAt;
+  if (isRuleActive(mute.windows?.[id], window, now)) return true;
+  return isRuleActive(mute.paused?.[id], window, now);
 }
 
-export function alertDecision(decision, settings, accountKey, mutePath) {
+export function isAlertMuted(mute, accountKey, window, now = Date.now()) {
+  if (isGuardPaused(mute, accountKey, window, now)) return true;
+  const id = muteId(accountKey, window);
+  return Boolean(id && isRuleActive(mute?.alerts?.[id], window, now));
+}
+
+export function isMuted(mute, accountKey, window, now = Date.now()) {
+  return isGuardPaused(mute, accountKey, window, now);
+}
+
+export function alertDecision(decision, settings, accountKey, mutePath, now = Date.now(), scope = 'desktop') {
   if (!decision) return null;
   let mute;
   try {
@@ -144,7 +169,8 @@ export function alertDecision(decision, settings, accountKey, mutePath) {
     return decision;
   }
   if (!mute) return decision;
-  const eligible = decision.windows.filter(window => !isMuted(mute, accountKey, window));
+  const check = scope === 'hook' ? isGuardPaused : isAlertMuted;
+  const eligible = decision.windows.filter(window => !check(mute, accountKey, window, now));
   return evaluateWindows(eligible, settings, decision);
 }
 

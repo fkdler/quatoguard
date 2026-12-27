@@ -8,9 +8,9 @@ import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { defaults, assess, advisory, isMuted, muteId, observeUsage, quotaSummary } from '../src/quota.mjs';
+import { defaults, assess, advisory, alertDecision, isAlertMuted, isGuardPaused, isMuted, muteId, observeUsage, quotaSummary } from '../src/quota.mjs';
 import { handleHook } from '../src/hooks.mjs';
-import { runMonitor, sample } from '../src/monitor.mjs';
+import { runMonitor, sample, shouldNotify } from '../src/monitor.mjs';
 import { readJson, statePaths, writeJson } from '../src/storage.mjs';
 
 const entry = fileURLToPath(new URL('../src/cli.mjs', import.meta.url));
@@ -111,7 +111,7 @@ test('window mute silences advisories until reset, unmute, account switch, or an
   const id = muteId(low.accountKey, lowDecision.limiting);
   writeJson(paths.status, low);
   writeJson(paths.mute, { id, mutedAt: baseTime });
-  assert.equal(isMuted(readJson(paths.mute), low.accountKey, lowDecision.limiting), true);
+  assert.equal(isMuted(readJson(paths.mute), low.accountKey, lowDecision.limiting, baseTime), true);
 
   const promptInput = { hook_event_name: 'UserPromptSubmit', session_id: 'session', turn_id: 'muted-turn' };
   const toolInput = { hook_event_name: 'PostToolUse', session_id: 'session', turn_id: 'muted-turn' };
@@ -171,6 +171,76 @@ test('missing identity or reset and broken preferences leave reminders enabled',
   assert.equal(JSON.parse(command(home, 'status')).muted, false);
   const input = { hook_event_name: 'PostToolUse', session_id: 's', turn_id: 'damaged' };
   assert.match(command(home, 'hook', input), /Critical Quota/);
+});
+
+test('desktop alerts persist across restarts, survive sample errors and tolerate reset timestamp jitter', t => {
+  const { paths } = sandbox(t);
+  const status5 = snapshot(0, 5);
+  const decision5 = assess(status5, defaults, baseTime);
+
+  // First critical reading alerts once.
+  assert.equal(shouldNotify(paths, status5, decision5, decision5, defaults, baseTime), true);
+  // Same level after a simulated monitor restart stays silent (persisted on disk).
+  assert.equal(shouldNotify(paths, status5, decision5, decision5, defaults, baseTime + 22_000), false);
+  // A transient sampling error must not clear the persisted alert state.
+  assert.equal(shouldNotify(paths, { state: 'error', reason: 'timeout' }, null, null, defaults, baseTime + 44_000), false);
+  assert.equal(shouldNotify(paths, status5, decision5, decision5, defaults, baseTime + 66_000), false);
+  // Minor resetsAt clock drift (+/- seconds) from the server must not re-trigger.
+  const drifted = snapshot(1, 5, 'account', baseTime + 3_600_000 + 3000);
+  const driftedDecision = assess(drifted, defaults, drifted.sampledAt);
+  assert.equal(shouldNotify(paths, drifted, driftedDecision, driftedDecision, defaults, drifted.sampledAt), false);
+  // Hook dedupe also tolerates minor resetsAt drift in the same turn.
+  const hookInput = { hook_event_name: 'PostToolUse', session_id: 's', turn_id: 'drift' };
+  writeJson(paths.status, status5);
+  assert.match(handleHook(paths, hookInput, baseTime).hookSpecificOutput.additionalContext, /5% remaining/);
+  writeJson(paths.status, drifted);
+  assert.equal(handleHook(paths, hookInput, drifted.sampledAt), undefined);
+  // A genuinely new reset window alerts again.
+  const nextWindow = snapshot(2, 5, 'account', baseTime + 5 * 3_600_000);
+  const nextDecision = assess(nextWindow, defaults, nextWindow.sampledAt);
+  assert.equal(shouldNotify(paths, nextWindow, nextDecision, nextDecision, defaults, nextWindow.sampledAt), true);
+  // Genuine recovery to normal resets alert history so a later drop alerts again.
+  const recovered = snapshot(3, 80, 'account', baseTime + 5 * 3_600_000);
+  const recoveredDecision = assess(recovered, defaults, recovered.sampledAt);
+  assert.equal(shouldNotify(paths, recovered, recoveredDecision, recoveredDecision, defaults, recovered.sampledAt), false);
+  assert.equal(shouldNotify(paths, nextWindow, nextDecision, nextDecision, defaults, nextWindow.sampledAt + 120_000), true);
+});
+
+test('alert-only mute keeps Codex hooks active while guard pause silences both and auto-resumes on expiry', t => {
+  const { paths } = sandbox(t);
+  const status = snapshot(0, 8);
+  const decision = assess(status, defaults, baseTime);
+  const shortWindow = status.buckets[0].windows[0];
+  const id = muteId(status.accountKey, shortWindow);
+  writeJson(paths.status, status);
+
+  // 1) 免打扰 (alerts-only) for 30 minutes: silences desktop alerts, keeps Codex hook active.
+  writeJson(paths.mute, { alerts: { [id]: { until: baseTime + 30 * 60_000, reset: shortWindow.resetsAt } } });
+  assert.equal(isAlertMuted(readJson(paths.mute), status.accountKey, shortWindow, baseTime), true);
+  assert.equal(isGuardPaused(readJson(paths.mute), status.accountKey, shortWindow, baseTime), false);
+  const desktopMuted = alertDecision(decision, defaults, status.accountKey, paths.mute, baseTime, 'desktop');
+  assert.equal(desktopMuted.level, 'normal');
+  assert.equal(shouldNotify(paths, status, decision, desktopMuted, defaults, baseTime), false);
+  const hookDuringAlertMute = handleHook(paths, { hook_event_name: 'PostToolUse', session_id: 's', turn_id: 't1' }, baseTime);
+  assert.match(hookDuringAlertMute.hookSpecificOutput.additionalContext, /\[Quota Guard - Low Quota\]/);
+
+  // Auto-resumes desktop alerts once the 30-minute timer expires (even before window reset).
+  const after30m = baseTime + 31 * 60_000;
+  const statusLater = snapshot(31, 8);
+  const decisionLater = assess(statusLater, defaults, after30m);
+  const desktopResumed = alertDecision(decisionLater, defaults, statusLater.accountKey, paths.mute, after30m, 'desktop');
+  assert.equal(desktopResumed.level, 'low');
+  assert.equal(shouldNotify(paths, statusLater, decisionLater, desktopResumed, defaults, after30m), true);
+
+  // 2) 暂不工作 (paused) for 30 minutes: silences BOTH desktop alerts and Codex hooks, then auto-resumes.
+  writeJson(paths.mute, { paused: { [id]: { until: baseTime + 30 * 60_000, reset: shortWindow.resetsAt } } });
+  assert.equal(isAlertMuted(readJson(paths.mute), status.accountKey, shortWindow, baseTime), true);
+  assert.equal(isGuardPaused(readJson(paths.mute), status.accountKey, shortWindow, baseTime), true);
+  assert.equal(handleHook(paths, { hook_event_name: 'PostToolUse', session_id: 's', turn_id: 't2' }, baseTime), undefined);
+  // After 30m, hook auto-resumes immediately (did not burn dedupe slot).
+  writeJson(paths.status, statusLater);
+  const hookResumed = handleHook(paths, { hook_event_name: 'PostToolUse', session_id: 's', turn_id: 't2' }, after30m);
+  assert.match(hookResumed.hookSpecificOutput.additionalContext, /\[Quota Guard - Low Quota\]/);
 });
 
 function sandbox(t) {

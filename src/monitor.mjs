@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { readQuota } from './app-server.mjs';
 import { alertDecision, assess, observeUsage, quotaSummary, readSettings } from './quota.mjs';
-import { key, listFiles, readJson, writeJson } from './storage.mjs';
+import { listFiles, readJson, writeJson } from './storage.mjs';
 
 export async function sample(codexHome, paths, settings, failures = 0, signal) {
   let result;
@@ -75,6 +75,64 @@ function prune(paths, retentionDays, now) {
   }
 }
 
+const ALERT_DRIFT_MS = 120_000;
+
+function readAlerts(path) {
+  try {
+    const saved = readJson(path);
+    return Array.isArray(saved) ? saved : [];
+  } catch {
+    return [];
+  }
+}
+
+function isFreshAlert(entry, now) {
+  if (!entry || typeof entry !== 'object' || !Number.isFinite(entry.at)) return false;
+  if (now - entry.at > 14 * 86_400_000) return false;
+  if (Number.isFinite(entry.resetsAt)) return entry.resetsAt > now - ALERT_DRIFT_MS;
+  return now - entry.at < (entry.minutes ?? 300) * 60_000;
+}
+
+function sameAlert(entry, accountKey, eligible) {
+  const { level, limiting } = eligible;
+  if ((entry.accountKey ?? null) !== (accountKey ?? null)) return false;
+  if (entry.level !== level) return false;
+  if ((entry.minutes ?? null) !== (limiting.minutes ?? null)) return false;
+  if (Number.isFinite(entry.resetsAt) && Number.isFinite(limiting.resetsAt)) {
+    return Math.abs(entry.resetsAt - limiting.resetsAt) <= ALERT_DRIFT_MS;
+  }
+  return (entry.resetsAt ?? null) === (limiting.resetsAt ?? null);
+}
+
+export function shouldNotify(paths, status, decision, eligible, settings, now = Date.now()) {
+  if (status?.state !== 'ok' || !decision) return false;
+  const saved = readAlerts(paths.alerts);
+  const active = saved.filter(entry => isFreshAlert(entry, now));
+  const accountKey = status.accountKey ?? null;
+  if (decision.level === 'normal') {
+    const remaining = active.filter(entry => (entry.accountKey ?? null) !== accountKey);
+    if (remaining.length !== saved.length) writeJson(paths.alerts, remaining);
+    return false;
+  }
+  if (!eligible || eligible.level === 'normal' || !settings.notifications) {
+    if (active.length !== saved.length) writeJson(paths.alerts, active);
+    return false;
+  }
+  if (active.some(entry => sameAlert(entry, accountKey, eligible))) {
+    if (active.length !== saved.length) writeJson(paths.alerts, active);
+    return false;
+  }
+  active.push({
+    accountKey,
+    level: eligible.level,
+    minutes: eligible.limiting.minutes ?? null,
+    resetsAt: eligible.limiting.resetsAt ?? null,
+    at: now,
+  });
+  writeJson(paths.alerts, active);
+  return true;
+}
+
 export async function runMonitor(codexHome, paths, signal, onUpdate) {
   if (process.platform !== 'win32') throw new Error('The first background monitor targets Windows.');
   // The pipe is a process lock. It never accepts commands or returns account data.
@@ -86,7 +144,6 @@ export async function runMonitor(codexHome, paths, signal, onUpdate) {
     if (error.code === 'EADDRINUSE') throw new Error('Quota Guard is already running for this Codex home.');
     throw error;
   }
-  let notification;
   let failures = 0;
   let nextPrune = 0;
   const history = [];
@@ -102,16 +159,8 @@ export async function runMonitor(codexHome, paths, signal, onUpdate) {
         delay = update.delay;
         failures = update.status.state === 'ok' ? 0 : failures + 1;
         const { decision, status } = update;
-        let alert = false;
-        const eligible = alertDecision(decision, settings, status.accountKey, paths.mute);
-        if (!eligible || eligible.level === 'normal') notification = undefined;
-        else if (settings.notifications) {
-          const id = key(status.accountKey, eligible.level, eligible.limiting.resetsAt, eligible.limiting.minutes);
-          if (id !== notification) {
-            alert = true;
-            notification = id;
-          }
-        }
+        const eligible = alertDecision(decision, settings, status.accountKey, paths.mute, status.sampledAt, 'desktop');
+        const alert = shouldNotify(paths, status, decision, eligible, settings, status.sampledAt);
         if (onUpdate) onUpdate(status, decision, alert, settings, eligible);
         else if (alert) notify(eligible);
         if (status.sampledAt >= nextPrune) {
