@@ -45,11 +45,13 @@ if ($Uninstall) {
 }
 
 # Compile the GUI host before interrupting any running instance.
-$compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+$framework = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
+$compiler = Join-Path $framework 'csc.exe'
+$wpf = Join-Path $framework 'WPF'
 $source = Join-Path $PSScriptRoot 'QuotaGuardTray.cs'
 [IO.Directory]::CreateDirectory($trayDir) | Out-Null
 $build = Join-Path $trayDir ('QuotaGuard.' + [Guid]::NewGuid().ToString('N') + '.exe')
-& $compiler /nologo /target:winexe /optimize+ /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Management.dll /reference:System.Web.Extensions.dll "/out:$build" $source
+& $compiler /nologo /target:winexe /optimize+ /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Management.dll /reference:System.Web.Extensions.dll "/reference:$framework\System.Xaml.dll" "/reference:$wpf\PresentationFramework.dll" "/reference:$wpf\PresentationCore.dll" "/reference:$wpf\WindowsBase.dll" "/out:$build" $source
 if ($LASTEXITCODE -ne 0) { throw 'Could not build the Windows tray application.' }
 
 # Double trailing backslashes before a closing quote in a Windows argument.

@@ -1,7 +1,9 @@
 # Exercise the actual tray loop without closing the user's real Codex sessions.
 $ErrorActionPreference = 'Stop'
 $dir = Join-Path ([IO.Path]::GetTempPath()) ('quota-guard-lifecycle-' + [Guid]::NewGuid().ToString('N'))
-$compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+$framework = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
+$compiler = Join-Path $framework 'csc.exe'
+$wpf = Join-Path $framework 'WPF'
 $fixture = 'QGClient' + [Guid]::NewGuid().ToString('N').Substring(0, 10) + '.exe'
 $binary = Join-Path $dir $fixture
 $tray = Join-Path $dir 'TestTray.exe'
@@ -33,7 +35,7 @@ try {
     [IO.File]::WriteAllText($sleeper, 'class Client {static void Main() {System.Threading.Thread.Sleep(45000);}}')
     & $compiler /nologo /target:winexe "/out:$binary" $sleeper
     if ($LASTEXITCODE) { throw 'Test client build failed.' }
-    & $compiler /nologo /target:winexe /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Management.dll /reference:System.Web.Extensions.dll "/out:$tray" $testSource
+    & $compiler /nologo /target:winexe /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Management.dll /reference:System.Web.Extensions.dll "/reference:$framework\System.Xaml.dll" "/reference:$wpf\PresentationFramework.dll" "/reference:$wpf\PresentationCore.dll" "/reference:$wpf\WindowsBase.dll" "/out:$tray" $testSource
     if ($LASTEXITCODE) { throw 'Test tray build failed.' }
     [IO.File]::WriteAllText($fake, @'
 const {join} = require('node:path');

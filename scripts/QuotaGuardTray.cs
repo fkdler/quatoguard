@@ -6,10 +6,18 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
 using System.Management;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
+using Wpf = System.Windows;
+using WpfControls = System.Windows.Controls;
+using WpfPrimitives = System.Windows.Controls.Primitives;
+using WpfInput = System.Windows.Input;
+using WpfInterop = System.Windows.Interop;
+using WpfMedia = System.Windows.Media;
+using WpfThreading = System.Windows.Threading;
 
 // A Windows GUI entry point for the scheduled task. Only the Node worker reads Codex data.
 internal sealed class QuotaGuardTray : ApplicationContext
@@ -76,117 +84,6 @@ internal sealed class QuotaGuardTray : ApplicationContext
         new DurationOption("2 小时", "2 小时后自动恢复", 120L * 60000),
     };
 
-    private static GraphicsPath RoundedRect(Rectangle bounds, int radius)
-    {
-        var path = new GraphicsPath();
-        int r = Math.Min(radius, Math.Min(bounds.Width, bounds.Height) / 2);
-        int d = r * 2;
-        if (d <= 0) {
-            path.AddRectangle(bounds);
-            return path;
-        }
-        path.AddArc(bounds.X, bounds.Y, d, d, 180, 90);
-        path.AddArc(bounds.Right - d, bounds.Y, d, d, 270, 90);
-        path.AddArc(bounds.Right - d, bounds.Bottom - d, d, d, 0, 90);
-        path.AddArc(bounds.X, bounds.Bottom - d, d, d, 90, 90);
-        path.CloseFigure();
-        return path;
-    }
-
-    private sealed class PillButton : Control
-    {
-        private readonly Color normalBg;
-        private readonly Color hoverBg;
-        private readonly Color pressBg;
-        private readonly Color borderColor;
-        private readonly int cornerRadius;
-        private bool hovered;
-        private bool pressed;
-
-        public event Action Activated;
-
-        public PillButton(string text, Font font, Color fore, Color surface, Color bg, Color hover, Color press, Color border, int radius)
-        {
-            Text = text;
-            Font = font;
-            ForeColor = fore;
-            normalBg = bg;
-            hoverBg = hover;
-            pressBg = press;
-            borderColor = border;
-            cornerRadius = radius;
-            Cursor = Cursors.Hand;
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint
-                | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-            BackColor = surface;
-        }
-
-        public void SetLabel(string value)
-        {
-            if (Text == value) return;
-            Text = value;
-            Invalidate();
-        }
-
-        protected override void OnMouseEnter(EventArgs e)
-        {
-            base.OnMouseEnter(e);
-            hovered = true;
-            Invalidate();
-        }
-
-        protected override void OnMouseLeave(EventArgs e)
-        {
-            base.OnMouseLeave(e);
-            hovered = false;
-            pressed = false;
-            Invalidate();
-        }
-
-        protected override void OnMouseDown(MouseEventArgs e)
-        {
-            base.OnMouseDown(e);
-            if (e.Button == MouseButtons.Left) {
-                pressed = true;
-                Invalidate();
-            }
-        }
-
-        protected override void OnMouseUp(MouseEventArgs e)
-        {
-            base.OnMouseUp(e);
-            bool fire = pressed && e.Button == MouseButtons.Left && ClientRectangle.Contains(e.Location);
-            pressed = false;
-            if (!IsDisposed) Invalidate();
-            if (fire && Activated != null) Activated();
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-            var rect = new Rectangle(0, 0, Width - 1, Height - 1);
-            Color fill = pressed ? pressBg : hovered ? hoverBg : normalBg;
-            using (var path = RoundedRect(rect, cornerRadius)) {
-                if (fill.A > 0) {
-                    using (var brush = new SolidBrush(fill)) e.Graphics.FillPath(brush, path);
-                }
-                if (borderColor.A > 0) {
-                    using (var pen = new Pen(borderColor, 1)) e.Graphics.DrawPath(pen, path);
-                }
-            }
-            using (var textBrush = new SolidBrush(Color.FromArgb(255, ForeColor.R, ForeColor.G, ForeColor.B)))
-            using (var sf = new StringFormat {
-                Alignment = StringAlignment.Center,
-                LineAlignment = StringAlignment.Center,
-                Trimming = StringTrimming.EllipsisCharacter,
-                FormatFlags = StringFormatFlags.NoWrap
-            }) {
-                e.Graphics.DrawString(Text, Font, textBrush, new RectangleF(0, 0, Width, Height), sf);
-            }
-        }
-    }
-
     [StructLayout(LayoutKind.Sequential)]
     private struct DwmMargins
     {
@@ -213,52 +110,55 @@ internal sealed class QuotaGuardTray : ApplicationContext
         public int SizeOfData;
     }
 
-    private sealed class AlertCard : Form
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WinRect
     {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WinPoint
+    {
+        public int X;
+        public int Y;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    private sealed class AlertCard : Wpf.Window
+    {
+        private const int GWL_EXSTYLE = -20;
         private const int WS_EX_TOPMOST = 0x00000008;
         private const int WS_EX_TOOLWINDOW = 0x00000080;
         private const int WS_EX_NOACTIVATE = 0x08000000;
-        private const int CS_DROPSHADOW = 0x00020000;
         private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
         private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
         private const int DWMWA_SYSTEMBACKDROP_TYPE = 38;
         private const int DWMWCP_ROUND = 2;
-        private const int DWMSBT_TRANSIENTWINDOW = 3; // Windows 11 Acrylic frosted glass
+        private const int DWMSBT_TRANSIENTWINDOW = 3; // Windows 11 native Fluent Acrylic
         private const int WCA_ACCENT_POLICY = 19;
         private const int ACCENT_ENABLE_ACRYLICBLURBEHIND = 4;
         private const int TotalSeconds = 10;
 
         private readonly bool dark;
-        private readonly Color fallbackBg;
-        private readonly Color cardBorder;
-        private readonly Color titleColor;
-        private readonly Color summaryColor;
-        private readonly Color detailColor;
-        private readonly Color accent;
-        private readonly Color badgeBg;
-        private readonly Color badgeFg;
-        private readonly string badgeText;
-        private readonly string metricText;
-        private readonly string summaryText;
-        private readonly string detailText;
-        private readonly Font brandFont;
-        private readonly Font badgeFont;
-        private readonly Font metricFont;
-        private readonly Font summaryFont;
-        private readonly Font detailFont;
-        private readonly Font buttonFont;
-        private readonly Font closeFont;
-        private readonly PillButton dismissButton;
-        private readonly PillButton durationButton;
-        private readonly ContextMenuStrip durationMenu;
-        private readonly ToolTip tip = new ToolTip { InitialDelay = 250, AutoPopDelay = 5000 };
-        private readonly Timer countdown = new Timer { Interval = 250 };
-        private double baseOpacity = 0.65;
-        private double hoverOpacity = 0.94;
+        private readonly WpfControls.Border rootBorder;
+        private readonly WpfControls.Button dismissButton;
+        private readonly WpfControls.Button durationButton;
+        private readonly WpfControls.ContextMenu durationMenu;
+        private readonly WpfThreading.DispatcherTimer countdown;
         private int remainingTicks = TotalSeconds * 4;
         private int selectedDurationIndex;
         private bool dropdownOpen;
         private bool closing;
+
+        public bool IsClosed { get; private set; }
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
@@ -269,7 +169,17 @@ internal sealed class QuotaGuardTray : ApplicationContext
         [DllImport("user32.dll")]
         private static extern int SetWindowCompositionAttribute(IntPtr hwnd, ref WindowCompositionAttributeData data);
 
-        protected override bool ShowWithoutActivation { get { return true; } }
+        [DllImport("user32.dll")]
+        private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll")]
+        private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr hWnd, out WinRect rect);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetCursorPos(out WinPoint pt);
 
         private static bool DetectDarkTheme()
         {
@@ -283,39 +193,145 @@ internal sealed class QuotaGuardTray : ApplicationContext
             }
         }
 
-        private void Dismiss()
+        private static WpfMedia.SolidColorBrush FrozenBrush(byte a, byte r, byte g, byte b)
         {
-            if (closing || IsDisposed) return;
-            closing = true;
-            countdown.Stop();
-            if (IsHandleCreated) BeginInvoke(new Action(Close));
-            else Close();
+            var brush = new WpfMedia.SolidColorBrush(WpfMedia.Color.FromArgb(a, r, g, b));
+            brush.Freeze();
+            return brush;
         }
 
-        private void RunActionAndClose(Action action)
+        private static WpfControls.Button CreateButton(
+            string text,
+            WpfMedia.Brush normalBg,
+            WpfMedia.Brush hoverBg,
+            WpfMedia.Brush pressBg,
+            WpfMedia.Brush fg,
+            WpfMedia.Brush border,
+            double minWidth,
+            double height,
+            double cornerRadius,
+            Wpf.FontWeight weight,
+            Wpf.Thickness padding,
+            string fontFamily,
+            double fontSize)
         {
-            if (closing || IsDisposed) return;
-            closing = true;
-            countdown.Stop();
-            Action finish = () => {
-                if (action != null) action();
-                if (!IsDisposed) Close();
+            var btn = new WpfControls.Button {
+                Content = text,
+                Foreground = fg,
+                Background = normalBg,
+                BorderBrush = border,
+                BorderThickness = border == WpfMedia.Brushes.Transparent ? new Wpf.Thickness(0) : new Wpf.Thickness(1),
+                FontFamily = new WpfMedia.FontFamily(fontFamily),
+                FontSize = fontSize,
+                FontWeight = weight,
+                Height = height,
+                MinWidth = minWidth,
+                Padding = padding,
+                Cursor = WpfInput.Cursors.Hand,
+                Focusable = false,
+                FocusVisualStyle = null,
+                UseLayoutRounding = true,
+                SnapsToDevicePixels = true
             };
-            if (IsHandleCreated) BeginInvoke(finish);
-            else finish();
+
+            var tpl = new WpfControls.ControlTemplate(typeof(WpfControls.Button));
+            var bd = new Wpf.FrameworkElementFactory(typeof(WpfControls.Border));
+            bd.Name = "bd";
+            bd.SetValue(WpfControls.Border.BackgroundProperty, new Wpf.TemplateBindingExtension(WpfControls.Button.BackgroundProperty));
+            bd.SetValue(WpfControls.Border.BorderBrushProperty, new Wpf.TemplateBindingExtension(WpfControls.Button.BorderBrushProperty));
+            bd.SetValue(WpfControls.Border.BorderThicknessProperty, new Wpf.TemplateBindingExtension(WpfControls.Button.BorderThicknessProperty));
+            bd.SetValue(WpfControls.Border.CornerRadiusProperty, new Wpf.CornerRadius(cornerRadius));
+            bd.SetValue(WpfControls.Border.PaddingProperty, new Wpf.TemplateBindingExtension(WpfControls.Button.PaddingProperty));
+            bd.SetValue(Wpf.UIElement.SnapsToDevicePixelsProperty, true);
+
+            var cp = new Wpf.FrameworkElementFactory(typeof(WpfControls.ContentPresenter));
+            cp.SetValue(Wpf.FrameworkElement.HorizontalAlignmentProperty, Wpf.HorizontalAlignment.Center);
+            cp.SetValue(Wpf.FrameworkElement.VerticalAlignmentProperty, Wpf.VerticalAlignment.Center);
+            bd.AppendChild(cp);
+            tpl.VisualTree = bd;
+
+            var hoverTrigger = new Wpf.Trigger { Property = Wpf.UIElement.IsMouseOverProperty, Value = true };
+            hoverTrigger.Setters.Add(new Wpf.Setter(WpfControls.Border.BackgroundProperty, hoverBg, "bd"));
+            tpl.Triggers.Add(hoverTrigger);
+
+            var pressTrigger = new Wpf.Trigger { Property = WpfPrimitives.ButtonBase.IsPressedProperty, Value = true };
+            pressTrigger.Setters.Add(new Wpf.Setter(WpfControls.Border.BackgroundProperty, pressBg, "bd"));
+            tpl.Triggers.Add(pressTrigger);
+
+            btn.Template = tpl;
+            return btn;
         }
 
-        protected override CreateParams CreateParams
+        private WpfControls.ContextMenu CreateDurationMenu(Action<int> onSelect)
         {
-            get {
-                CreateParams cp = base.CreateParams;
-                cp.ExStyle |= WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
-                cp.ClassStyle |= CS_DROPSHADOW;
-                return cp;
+            WpfMedia.Brush menuBg = dark ? FrozenBrush(248, 32, 35, 43) : FrozenBrush(252, 250, 251, 254);
+            WpfMedia.Brush menuBorder = dark ? FrozenBrush(80, 255, 255, 255) : FrozenBrush(95, 148, 163, 184);
+            WpfMedia.Brush itemFg = dark ? FrozenBrush(255, 240, 243, 248) : FrozenBrush(255, 24, 28, 36);
+            WpfMedia.Brush itemHover = dark ? FrozenBrush(255, 56, 62, 76) : FrozenBrush(255, 229, 236, 246);
+
+            var menu = new WpfControls.ContextMenu {
+                Background = menuBg,
+                BorderBrush = menuBorder,
+                BorderThickness = new Wpf.Thickness(1),
+                Padding = new Wpf.Thickness(4),
+                HasDropShadow = true,
+                FontFamily = new WpfMedia.FontFamily("Microsoft YaHei UI"),
+                FontSize = 12,
+                UseLayoutRounding = true,
+                SnapsToDevicePixels = true
+            };
+
+            var menuTpl = new WpfControls.ControlTemplate(typeof(WpfControls.ContextMenu));
+            var menuBd = new Wpf.FrameworkElementFactory(typeof(WpfControls.Border));
+            menuBd.SetValue(WpfControls.Border.BackgroundProperty, new Wpf.TemplateBindingExtension(WpfControls.ContextMenu.BackgroundProperty));
+            menuBd.SetValue(WpfControls.Border.BorderBrushProperty, new Wpf.TemplateBindingExtension(WpfControls.ContextMenu.BorderBrushProperty));
+            menuBd.SetValue(WpfControls.Border.BorderThicknessProperty, new Wpf.TemplateBindingExtension(WpfControls.ContextMenu.BorderThicknessProperty));
+            menuBd.SetValue(WpfControls.Border.CornerRadiusProperty, new Wpf.CornerRadius(7));
+            menuBd.SetValue(WpfControls.Border.PaddingProperty, new Wpf.TemplateBindingExtension(WpfControls.ContextMenu.PaddingProperty));
+            var itemsPresenter = new Wpf.FrameworkElementFactory(typeof(WpfControls.ItemsPresenter));
+            menuBd.AppendChild(itemsPresenter);
+            menuTpl.VisualTree = menuBd;
+            menu.Template = menuTpl;
+
+            var itemTpl = new WpfControls.ControlTemplate(typeof(WpfControls.MenuItem));
+            var itemBd = new Wpf.FrameworkElementFactory(typeof(WpfControls.Border));
+            itemBd.Name = "itemBd";
+            itemBd.SetValue(WpfControls.Border.BackgroundProperty, WpfMedia.Brushes.Transparent);
+            itemBd.SetValue(WpfControls.Border.CornerRadiusProperty, new Wpf.CornerRadius(5));
+            itemBd.SetValue(WpfControls.Border.PaddingProperty, new Wpf.Thickness(10, 6, 12, 6));
+            var headerPresenter = new Wpf.FrameworkElementFactory(typeof(WpfControls.ContentPresenter));
+            headerPresenter.SetValue(WpfControls.ContentPresenter.ContentSourceProperty, "Header");
+            headerPresenter.SetValue(Wpf.FrameworkElement.VerticalAlignmentProperty, Wpf.VerticalAlignment.Center);
+            itemBd.AppendChild(headerPresenter);
+            itemTpl.VisualTree = itemBd;
+            var hl = new Wpf.Trigger { Property = WpfControls.MenuItem.IsHighlightedProperty, Value = true };
+            hl.Setters.Add(new Wpf.Setter(WpfControls.Border.BackgroundProperty, itemHover, "itemBd"));
+            itemTpl.Triggers.Add(hl);
+
+            for (int i = 0; i < DurationOptions.Length; i++) {
+                int idx = i;
+                var mi = new WpfControls.MenuItem {
+                    Header = (i == selectedDurationIndex ? "✓  " : "     ") + DurationOptions[i].MenuLabel,
+                    Foreground = itemFg,
+                    FontFamily = new WpfMedia.FontFamily("Microsoft YaHei UI"),
+                    FontSize = 12,
+                    Template = itemTpl,
+                    Cursor = WpfInput.Cursors.Hand
+                };
+                mi.Click += (s, e) => onSelect(idx);
+                menu.Items.Add(mi);
             }
+
+            menu.Opened += (s, e) => {
+                dropdownOpen = true;
+                var src = Wpf.PresentationSource.FromVisual(menu) as WpfInterop.HwndSource;
+                if (src != null) SetForegroundWindow(src.Handle);
+            };
+            menu.Closed += (s, e) => { dropdownOpen = false; };
+            return menu;
         }
 
-        private bool EnableAcrylicBlur(uint abgrTint)
+        private bool EnableLegacyAcrylicBlur(IntPtr hwnd, uint abgrTint)
         {
             var accentPolicy = new AccentPolicy {
                 AccentState = ACCENT_ENABLE_ACRYLICBLURBEHIND,
@@ -332,315 +348,441 @@ internal sealed class QuotaGuardTray : ApplicationContext
                     Data = ptr,
                     SizeOfData = size
                 };
-                return SetWindowCompositionAttribute(Handle, ref data) != 0;
+                return SetWindowCompositionAttribute(hwnd, ref data) != 0;
             } finally {
                 Marshal.FreeHGlobal(ptr);
             }
         }
 
-        protected override void OnHandleCreated(EventArgs e)
+        private void PositionBottomRight()
         {
-            base.OnHandleCreated(e);
-            bool dwmRounded = false;
-            try {
-                int darkFlag = dark ? 1 : 0;
-                DwmSetWindowAttribute(Handle, DWMWA_USE_IMMERSIVE_DARK_MODE, ref darkFlag, sizeof(int));
-
-                int pref = DWMWCP_ROUND;
-                dwmRounded = DwmSetWindowAttribute(Handle, DWMWA_WINDOW_CORNER_PREFERENCE, ref pref, sizeof(int)) == 0;
-
-                // ~55-60% frosted tint (AABBGGRR): dark slate 0x8C201A16 / light mist 0x96FBF7F4
-                uint tint = dark ? 0x8C201A16u : 0x96FBF7F4u;
-                var margins = new DwmMargins { Left = -1, Right = -1, Top = -1, Bottom = -1 };
-                bool frosted = DwmExtendFrameIntoClientArea(Handle, ref margins) == 0 && EnableAcrylicBlur(tint);
-                if (!frosted) {
-                    int backdrop = DWMSBT_TRANSIENTWINDOW;
-                    frosted = DwmSetWindowAttribute(Handle, DWMWA_SYSTEMBACKDROP_TYPE, ref backdrop, sizeof(int)) == 0
-                        && DwmExtendFrameIntoClientArea(Handle, ref margins) == 0;
-                }
-                if (frosted) {
-                    BackColor = Color.Black;
-                    foreach (Control child in Controls) child.BackColor = Color.Black;
-                    // Keep Opacity = 1.0 so DWM blurs 100% of what is behind without leaking unblurred text.
-                    baseOpacity = 1.0;
-                    hoverOpacity = 1.0;
-                    Opacity = 1.0;
-                }
-            } catch {
-                // Fall back to translucent rounded card on older Windows versions.
-            }
-            if (!dwmRounded) {
-                using (var path = RoundedRect(new Rectangle(0, 0, Width, Height), 12)) {
-                    Region = new Region(path);
-                }
-            }
+            Wpf.Rect area = Wpf.SystemParameters.WorkArea;
+            double w = ActualWidth > 0 ? ActualWidth : Width;
+            double h = ActualHeight > 0 ? ActualHeight : 124;
+            Left = area.Right - w - 18;
+            Top = area.Bottom - h - 18;
         }
 
-        public AlertCard(string level, string metric, string summary, string detail, bool canControl, Action<long> onMuteAlerts, Action<long> onPauseGuard)
-            : this(level, metric, summary, detail, canControl, onMuteAlerts, onPauseGuard, DetectDarkTheme())
+        private bool IsCursorInside()
+        {
+            IntPtr hwnd = new WpfInterop.WindowInteropHelper(this).Handle;
+            if (hwnd == IntPtr.Zero) return false;
+            WinRect rect;
+            WinPoint pt;
+            if (!GetWindowRect(hwnd, out rect) || !GetCursorPos(out pt)) return false;
+            return pt.X >= rect.Left && pt.X <= rect.Right && pt.Y >= rect.Top && pt.Y <= rect.Bottom;
+        }
+
+        public void CloseImmediately()
+        {
+            if (IsClosed) return;
+            closing = true;
+            countdown.Stop();
+            if (durationMenu != null) durationMenu.IsOpen = false;
+            Close();
+        }
+
+        public void Dismiss()
+        {
+            if (closing || IsClosed) return;
+            closing = true;
+            countdown.Stop();
+            if (durationMenu != null) durationMenu.IsOpen = false;
+            Dispatcher.BeginInvoke(WpfThreading.DispatcherPriority.Normal, new Action(() => {
+                if (!IsClosed) Close();
+            }));
+        }
+
+        private void RunActionAndClose(Action action)
+        {
+            if (closing || IsClosed) return;
+            closing = true;
+            countdown.Stop();
+            if (durationMenu != null) durationMenu.IsOpen = false;
+            Dispatcher.BeginInvoke(WpfThreading.DispatcherPriority.Normal, new Action(() => {
+                if (action != null) action();
+                if (!IsClosed) Close();
+            }));
+        }
+
+        public AlertCard(string level, string metric, string summary, bool canControl, Action<long> onMuteAlerts, Action<long> onPauseGuard)
+            : this(level, metric, summary, canControl, onMuteAlerts, onPauseGuard, DetectDarkTheme())
         {
         }
 
-        internal AlertCard(string level, string metric, string summary, string detail, bool canControl, Action<long> onMuteAlerts, Action<long> onPauseGuard, bool darkTheme)
+        internal AlertCard(string level, string metric, string summary, bool canControl, Action<long> onMuteAlerts, Action<long> onPauseGuard, bool darkTheme)
         {
             dark = darkTheme;
-            metricText = metric ?? "";
-            summaryText = summary ?? "";
-            detailText = detail ?? "";
-
             bool isCritical = level == "critical";
             bool isLow = level == "low";
-            badgeText = isCritical ? "临界预警" : isLow ? "低额度" : "额度预警";
+            string badgeText = isCritical ? "临界预警" : isLow ? "低额度" : "额度预警";
+
+            WpfMedia.Brush titleFg;
+            WpfMedia.Brush summaryFg;
+            WpfMedia.Brush closeFg;
+            WpfMedia.Brush accentFg;
+            WpfMedia.Brush badgeBg;
+            WpfMedia.Brush badgeFg;
+            WpfMedia.Brush primaryBg;
+            WpfMedia.Brush primaryHover;
+            WpfMedia.Brush primaryPress;
+            WpfMedia.Brush pauseHover;
+            WpfMedia.Brush pausePress;
+            WpfMedia.Brush pauseBorder;
 
             if (dark) {
-                fallbackBg = Color.FromArgb(24, 26, 32);
-                cardBorder = Color.FromArgb(95, 255, 255, 255);
-                titleColor = Color.FromArgb(250, 251, 253);
-                summaryColor = Color.FromArgb(236, 239, 244);
-                detailColor = Color.FromArgb(196, 202, 214);
+                titleFg = FrozenBrush(255, 252, 253, 255);
+                summaryFg = FrozenBrush(255, 236, 240, 248);
+                closeFg = FrozenBrush(255, 196, 202, 214);
                 if (isCritical) {
-                    accent = Color.FromArgb(248, 82, 82);
-                    badgeBg = Color.FromArgb(185, 76, 26, 30);
-                    badgeFg = Color.FromArgb(254, 184, 184);
+                    accentFg = FrozenBrush(255, 248, 92, 92);
+                    badgeBg = FrozenBrush(215, 92, 30, 34);
+                    badgeFg = FrozenBrush(255, 255, 192, 192);
+                    primaryBg = FrozenBrush(255, 226, 62, 62);
+                    primaryHover = FrozenBrush(255, 240, 78, 78);
+                    primaryPress = FrozenBrush(255, 198, 48, 48);
+                    pauseHover = FrozenBrush(235, 118, 38, 42);
+                    pausePress = FrozenBrush(250, 138, 46, 52);
+                    pauseBorder = FrozenBrush(175, 248, 92, 92);
                 } else if (isLow) {
-                    accent = Color.FromArgb(251, 130, 42);
-                    badgeBg = Color.FromArgb(185, 76, 38, 18);
-                    badgeFg = Color.FromArgb(254, 200, 140);
+                    accentFg = FrozenBrush(255, 251, 140, 52);
+                    badgeBg = FrozenBrush(215, 92, 46, 18);
+                    badgeFg = FrozenBrush(255, 255, 205, 150);
+                    primaryBg = FrozenBrush(255, 234, 108, 28);
+                    primaryHover = FrozenBrush(255, 246, 124, 44);
+                    primaryPress = FrozenBrush(255, 206, 92, 20);
+                    pauseHover = FrozenBrush(235, 114, 58, 24);
+                    pausePress = FrozenBrush(250, 134, 68, 30);
+                    pauseBorder = FrozenBrush(175, 251, 140, 52);
                 } else {
-                    accent = Color.FromArgb(245, 168, 22);
-                    badgeBg = Color.FromArgb(185, 72, 50, 16);
-                    badgeFg = Color.FromArgb(253, 220, 108);
+                    accentFg = FrozenBrush(255, 245, 178, 36);
+                    badgeBg = FrozenBrush(215, 86, 60, 18);
+                    badgeFg = FrozenBrush(255, 254, 224, 126);
+                    primaryBg = FrozenBrush(255, 217, 125, 12);
+                    primaryHover = FrozenBrush(255, 232, 142, 24);
+                    primaryPress = FrozenBrush(255, 192, 108, 8);
+                    pauseHover = FrozenBrush(235, 108, 76, 24);
+                    pausePress = FrozenBrush(250, 126, 90, 28);
+                    pauseBorder = FrozenBrush(175, 245, 178, 36);
                 }
             } else {
-                fallbackBg = Color.FromArgb(248, 250, 253);
-                cardBorder = Color.FromArgb(110, 148, 163, 184);
-                titleColor = Color.FromArgb(18, 20, 26);
-                summaryColor = Color.FromArgb(30, 34, 42);
-                detailColor = Color.FromArgb(72, 80, 94);
+                titleFg = FrozenBrush(255, 18, 20, 26);
+                summaryFg = FrozenBrush(255, 32, 37, 48);
+                closeFg = FrozenBrush(255, 80, 88, 102);
                 if (isCritical) {
-                    accent = Color.FromArgb(220, 38, 38);
-                    badgeBg = Color.FromArgb(215, 254, 226, 226);
-                    badgeFg = Color.FromArgb(185, 28, 28);
+                    accentFg = FrozenBrush(255, 220, 38, 38);
+                    badgeBg = FrozenBrush(245, 254, 226, 226);
+                    badgeFg = FrozenBrush(255, 185, 28, 28);
+                    primaryBg = FrozenBrush(255, 220, 38, 38);
+                    primaryHover = FrozenBrush(255, 200, 30, 30);
+                    primaryPress = FrozenBrush(255, 178, 24, 24);
+                    pauseHover = FrozenBrush(255, 254, 208, 208);
+                    pausePress = FrozenBrush(255, 252, 190, 190);
+                    pauseBorder = FrozenBrush(175, 220, 38, 38);
                 } else if (isLow) {
-                    accent = Color.FromArgb(234, 88, 12);
-                    badgeBg = Color.FromArgb(215, 255, 237, 213);
-                    badgeFg = Color.FromArgb(194, 65, 12);
+                    accentFg = FrozenBrush(255, 234, 88, 12);
+                    badgeBg = FrozenBrush(245, 255, 237, 213);
+                    badgeFg = FrozenBrush(255, 194, 65, 12);
+                    primaryBg = FrozenBrush(255, 234, 88, 12);
+                    primaryHover = FrozenBrush(255, 214, 76, 8);
+                    primaryPress = FrozenBrush(255, 190, 66, 6);
+                    pauseHover = FrozenBrush(255, 254, 224, 192);
+                    pausePress = FrozenBrush(255, 252, 208, 168);
+                    pauseBorder = FrozenBrush(175, 234, 88, 12);
                 } else {
-                    accent = Color.FromArgb(217, 119, 6);
-                    badgeBg = Color.FromArgb(215, 254, 243, 199);
-                    badgeFg = Color.FromArgb(180, 83, 9);
+                    accentFg = FrozenBrush(255, 217, 119, 6);
+                    badgeBg = FrozenBrush(245, 254, 243, 199);
+                    badgeFg = FrozenBrush(255, 180, 83, 9);
+                    primaryBg = FrozenBrush(255, 217, 119, 6);
+                    primaryHover = FrozenBrush(255, 198, 106, 4);
+                    primaryPress = FrozenBrush(255, 176, 92, 4);
+                    pauseHover = FrozenBrush(255, 254, 234, 172);
+                    pausePress = FrozenBrush(255, 252, 222, 142);
+                    pauseBorder = FrozenBrush(175, 217, 119, 6);
                 }
             }
 
-            FormBorderStyle = FormBorderStyle.None;
-            StartPosition = FormStartPosition.Manual;
+            Width = 440;
+            SizeToContent = Wpf.SizeToContent.Height;
+            WindowStyle = Wpf.WindowStyle.None;
+            ResizeMode = Wpf.ResizeMode.NoResize;
+            ShowActivated = false;
             ShowInTaskbar = false;
-            TopMost = true;
-            BackColor = fallbackBg;
-            Opacity = baseOpacity;
-            ClientSize = new Size(444, 152);
-            DoubleBuffered = true;
+            Topmost = true;
+            Background = WpfMedia.Brushes.Transparent;
+            UseLayoutRounding = true;
+            SnapsToDevicePixels = true;
 
-            brandFont = new Font("Microsoft YaHei UI", 10f, FontStyle.Bold);
-            badgeFont = new Font("Microsoft YaHei UI", 8f, FontStyle.Bold);
-            metricFont = new Font("Segoe UI", 14.5f, FontStyle.Bold);
-            summaryFont = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
-            detailFont = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Regular);
-            buttonFont = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Regular);
-            closeFont = new Font("Segoe UI", 10f, FontStyle.Regular);
+            WpfMedia.TextOptions.SetTextRenderingMode(this, WpfMedia.TextRenderingMode.ClearType);
+            WpfMedia.TextOptions.SetTextFormattingMode(this, WpfMedia.TextFormattingMode.Display);
 
-            var closeButton = new PillButton(
-                "×", closeFont, detailColor, fallbackBg,
-                Color.Transparent,
-                dark ? Color.FromArgb(140, 255, 255, 255) : Color.FromArgb(65, 15, 23, 42),
-                dark ? Color.FromArgb(180, 255, 255, 255) : Color.FromArgb(95, 15, 23, 42),
-                Color.Transparent, 6);
-            closeButton.Size = new Size(26, 26);
-            closeButton.Location = new Point(406, 11);
-            closeButton.Activated += Dismiss;
-            Controls.Add(closeButton);
+            rootBorder = new WpfControls.Border {
+                Background = dark ? FrozenBrush(65, 22, 24, 30) : FrozenBrush(65, 250, 251, 254),
+                Padding = new Wpf.Thickness(18, 14, 16, 15),
+                UseLayoutRounding = true,
+                SnapsToDevicePixels = true
+            };
+            WpfMedia.RenderOptions.SetClearTypeHint(rootBorder, WpfMedia.ClearTypeHint.Enabled);
 
-            Color primaryFill = (dark && level == "warn") ? Color.FromArgb(235, 217, 119, 6) : Color.FromArgb(235, accent.R, accent.G, accent.B);
-            Color primaryHover = dark
-                ? Color.FromArgb(250, Math.Min(255, primaryFill.R + 14), Math.Min(255, primaryFill.G + 14), Math.Min(255, primaryFill.B + 14))
-                : Color.FromArgb(250, Math.Max(0, primaryFill.R - 18), Math.Max(0, primaryFill.G - 14), Math.Max(0, primaryFill.B - 10));
-            Color primaryPress = Color.FromArgb(255, Math.Max(0, primaryFill.R - 30), Math.Max(0, primaryFill.G - 24), Math.Max(0, primaryFill.B - 18));
+            var stack = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical };
 
-            dismissButton = new PillButton(
-                "知道了 · 10s", buttonFont, Color.White, fallbackBg,
-                primaryFill, primaryHover, primaryPress, Color.Transparent, 7);
-            dismissButton.Size = new Size(104, 30);
-            dismissButton.Location = new Point(322, 108);
-            dismissButton.Activated += Dismiss;
-            Controls.Add(dismissButton);
+            // Header row: QuotaGuard + severity pill + metric + close
+            var header = new WpfControls.DockPanel { LastChildFill = false };
+            var leftHeader = new WpfControls.StackPanel {
+                Orientation = WpfControls.Orientation.Horizontal,
+                VerticalAlignment = Wpf.VerticalAlignment.Center
+            };
+            leftHeader.Children.Add(new WpfControls.TextBlock {
+                Text = "QuotaGuard",
+                FontFamily = new WpfMedia.FontFamily("Segoe UI, Microsoft YaHei UI"),
+                FontSize = 14,
+                FontWeight = Wpf.FontWeights.SemiBold,
+                Foreground = titleFg,
+                VerticalAlignment = Wpf.VerticalAlignment.Center
+            });
+            leftHeader.Children.Add(new WpfControls.Border {
+                Background = badgeBg,
+                CornerRadius = new Wpf.CornerRadius(10),
+                Padding = new Wpf.Thickness(8, 2, 8, 2),
+                Margin = new Wpf.Thickness(8, 0, 0, 0),
+                VerticalAlignment = Wpf.VerticalAlignment.Center,
+                Child = new WpfControls.TextBlock {
+                    Text = badgeText,
+                    FontFamily = new WpfMedia.FontFamily("Microsoft YaHei UI"),
+                    FontSize = 11,
+                    FontWeight = Wpf.FontWeights.SemiBold,
+                    Foreground = badgeFg
+                }
+            });
+            WpfControls.DockPanel.SetDock(leftHeader, WpfControls.Dock.Left);
+            header.Children.Add(leftHeader);
+
+            var rightHeader = new WpfControls.StackPanel {
+                Orientation = WpfControls.Orientation.Horizontal,
+                VerticalAlignment = Wpf.VerticalAlignment.Center
+            };
+            if (!String.IsNullOrEmpty(metric)) {
+                rightHeader.Children.Add(new WpfControls.TextBlock {
+                    Text = metric,
+                    FontFamily = new WpfMedia.FontFamily("Segoe UI"),
+                    FontSize = 20,
+                    FontWeight = Wpf.FontWeights.Bold,
+                    Foreground = accentFg,
+                    VerticalAlignment = Wpf.VerticalAlignment.Center,
+                    Margin = new Wpf.Thickness(0, -1, 8, 0)
+                });
+            }
+            var closeButton = CreateButton(
+                "×",
+                WpfMedia.Brushes.Transparent,
+                dark ? FrozenBrush(42, 255, 255, 255) : FrozenBrush(28, 15, 23, 42),
+                dark ? FrozenBrush(68, 255, 255, 255) : FrozenBrush(46, 15, 23, 42),
+                closeFg,
+                WpfMedia.Brushes.Transparent,
+                26, 26, 6,
+                Wpf.FontWeights.Normal,
+                new Wpf.Thickness(0),
+                "Segoe UI", 15);
+            closeButton.Width = 26;
+            closeButton.Click += (s, e) => Dismiss();
+            rightHeader.Children.Add(closeButton);
+            WpfControls.DockPanel.SetDock(rightHeader, WpfControls.Dock.Right);
+            header.Children.Add(rightHeader);
+            stack.Children.Add(header);
+
+            // Reset time summary row
+            stack.Children.Add(new WpfControls.TextBlock {
+                Text = summary ?? "",
+                FontFamily = new WpfMedia.FontFamily("Microsoft YaHei UI"),
+                FontSize = 13,
+                FontWeight = Wpf.FontWeights.Normal,
+                Foreground = summaryFg,
+                Margin = new Wpf.Thickness(0, 8, 0, 0),
+                TextTrimming = Wpf.TextTrimming.CharacterEllipsis
+            });
+
+            // Action row
+            var actions = new WpfControls.DockPanel {
+                LastChildFill = false,
+                Margin = new Wpf.Thickness(0, 14, 0, 0)
+            };
 
             if (canControl && (onMuteAlerts != null || onPauseGuard != null)) {
-                Color secBg = dark ? Color.FromArgb(150, 44, 48, 58) : Color.FromArgb(190, 248, 250, 253);
-                Color secHover = dark ? Color.FromArgb(195, 60, 66, 80) : Color.FromArgb(230, 234, 240, 248);
-                Color secPress = dark ? Color.FromArgb(225, 74, 82, 98) : Color.FromArgb(245, 220, 228, 240);
-                Color secBorder = dark ? Color.FromArgb(115, 255, 255, 255) : Color.FromArgb(135, 148, 163, 184);
+                WpfMedia.Brush secBg = dark ? FrozenBrush(190, 52, 56, 68) : FrozenBrush(225, 242, 245, 250);
+                WpfMedia.Brush secHover = dark ? FrozenBrush(225, 66, 72, 86) : FrozenBrush(245, 228, 235, 245);
+                WpfMedia.Brush secPress = dark ? FrozenBrush(245, 78, 86, 102) : FrozenBrush(255, 214, 224, 238);
+                WpfMedia.Brush secBorder = dark ? FrozenBrush(85, 255, 255, 255) : FrozenBrush(110, 148, 163, 184);
+                WpfMedia.Brush secFg = dark ? FrozenBrush(255, 244, 246, 250) : FrozenBrush(255, 28, 32, 40);
 
-                durationMenu = new ContextMenuStrip();
-                durationMenu.ShowImageMargin = false;
-                durationMenu.Opened += (s, e) => { dropdownOpen = true; Opacity = hoverOpacity; };
-                durationMenu.Closed += (s, e) => { dropdownOpen = false; };
-                for (int i = 0; i < DurationOptions.Length; i++) {
-                    int idx = i;
-                    var item = new ToolStripMenuItem(DurationOptions[i].MenuLabel);
-                    item.Checked = (i == selectedDurationIndex);
-                    item.Click += (s, e) => {
-                        selectedDurationIndex = idx;
-                        for (int j = 0; j < durationMenu.Items.Count; j++) {
-                            var mi = durationMenu.Items[j] as ToolStripMenuItem;
-                            if (mi != null) mi.Checked = (j == idx);
-                        }
-                        if (durationButton != null && !durationButton.IsDisposed) {
-                            durationButton.SetLabel(DurationOptions[idx].ShortLabel + " ▾");
-                        }
-                    };
-                    durationMenu.Items.Add(item);
-                }
+                var leftButtons = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Horizontal };
 
-                durationButton = new PillButton(
-                    DurationOptions[0].ShortLabel + " ▾", buttonFont, summaryColor, fallbackBg,
-                    dark ? Color.FromArgb(125, 36, 40, 50) : Color.FromArgb(180, 252, 253, 255),
-                    secHover, secPress, secBorder, 7);
-                durationButton.Size = new Size(96, 30);
-                durationButton.Location = new Point(18, 108);
-                durationButton.Activated += () => {
-                    if (closing || IsDisposed || durationMenu == null) return;
-                    durationMenu.Show(durationButton, new Point(0, durationButton.Height + 2));
+                durationMenu = CreateDurationMenu(idx => {
+                    selectedDurationIndex = idx;
+                    for (int j = 0; j < durationMenu.Items.Count; j++) {
+                        var mi = durationMenu.Items[j] as WpfControls.MenuItem;
+                        if (mi != null) mi.Header = (j == idx ? "✓  " : "     ") + DurationOptions[j].MenuLabel;
+                    }
+                    if (durationButton != null) durationButton.Content = DurationOptions[idx].ShortLabel + " ▾";
+                });
+
+                durationButton = CreateButton(
+                    DurationOptions[0].ShortLabel + " ▾",
+                    secBg, secHover, secPress, secFg, secBorder,
+                    92, 30, 6,
+                    Wpf.FontWeights.Normal,
+                    new Wpf.Thickness(10, 0, 10, 0),
+                    "Microsoft YaHei UI", 12);
+                durationButton.ToolTip = "选择免打扰或暂不工作的自动恢复时间（默认在下次额度重置后恢复）";
+                WpfControls.ToolTipService.SetInitialShowDelay(durationButton, 250);
+                WpfControls.ToolTipService.SetShowDuration(durationButton, 5000);
+                durationButton.Click += (s, e) => {
+                    if (closing || IsClosed || durationMenu == null) return;
+                    durationMenu.PlacementTarget = durationButton;
+                    durationMenu.Placement = WpfPrimitives.PlacementMode.Bottom;
+                    durationMenu.VerticalOffset = 4;
+                    durationMenu.IsOpen = true;
                 };
-                tip.SetToolTip(durationButton, "选择免打扰或暂不工作的自动恢复时间（默认在下次额度重置后恢复）");
-                Controls.Add(durationButton);
+                leftButtons.Children.Add(durationButton);
 
                 if (onMuteAlerts != null) {
-                    var muteAlertsButton = new PillButton(
-                        "免打扰", buttonFont, summaryColor, fallbackBg,
-                        secBg, secHover, secPress, secBorder, 7);
-                    muteAlertsButton.Size = new Size(76, 30);
-                    muteAlertsButton.Location = new Point(122, 108);
-                    muteAlertsButton.Activated += () => {
+                    var muteAlertsButton = CreateButton(
+                        "免打扰",
+                        secBg, secHover, secPress, secFg, secBorder,
+                        70, 30, 6,
+                        Wpf.FontWeights.Normal,
+                        new Wpf.Thickness(11, 0, 11, 0),
+                        "Microsoft YaHei UI", 12);
+                    muteAlertsButton.Margin = new Wpf.Thickness(8, 0, 0, 0);
+                    muteAlertsButton.ToolTip = "仅关闭桌面弹窗提醒，仍继续向 Codex 模型同步低额度提示";
+                    WpfControls.ToolTipService.SetInitialShowDelay(muteAlertsButton, 250);
+                    WpfControls.ToolTipService.SetShowDuration(muteAlertsButton, 5000);
+                    muteAlertsButton.Click += (s, e) => {
                         long ms = DurationOptions[selectedDurationIndex].DurationMs;
                         RunActionAndClose(() => onMuteAlerts(ms));
                     };
-                    tip.SetToolTip(muteAlertsButton, "仅关闭桌面弹窗提醒，仍继续向 Codex 模型同步低额度提示");
-                    Controls.Add(muteAlertsButton);
+                    leftButtons.Children.Add(muteAlertsButton);
                 }
 
                 if (onPauseGuard != null) {
-                    Color pauseBorder = dark
-                        ? Color.FromArgb(165, accent.R, accent.G, accent.B)
-                        : Color.FromArgb(165, accent.R, accent.G, accent.B);
-                    var pauseButton = new PillButton(
-                        "暂不工作", buttonFont, badgeFg, fallbackBg,
-                        badgeBg, secHover, secPress, pauseBorder, 7);
-                    pauseButton.Size = new Size(88, 30);
-                    pauseButton.Location = new Point(204, 108);
-                    pauseButton.Activated += () => {
+                    var pauseButton = CreateButton(
+                        "暂不工作",
+                        badgeBg, pauseHover, pausePress, badgeFg, pauseBorder,
+                        82, 30, 6,
+                        Wpf.FontWeights.Normal,
+                        new Wpf.Thickness(11, 0, 11, 0),
+                        "Microsoft YaHei UI", 12);
+                    pauseButton.Margin = new Wpf.Thickness(8, 0, 0, 0);
+                    pauseButton.ToolTip = "同时暂停桌面弹窗和 Codex 模型提醒，到期或下次重置后自动恢复";
+                    WpfControls.ToolTipService.SetInitialShowDelay(pauseButton, 250);
+                    WpfControls.ToolTipService.SetShowDuration(pauseButton, 5000);
+                    pauseButton.Click += (s, e) => {
                         long ms = DurationOptions[selectedDurationIndex].DurationMs;
                         RunActionAndClose(() => onPauseGuard(ms));
                     };
-                    tip.SetToolTip(pauseButton, "同时暂停桌面弹窗和 Codex 模型提醒，到期或下次重置后自动恢复");
-                    Controls.Add(pauseButton);
+                    leftButtons.Children.Add(pauseButton);
                 }
+
+                WpfControls.DockPanel.SetDock(leftButtons, WpfControls.Dock.Left);
+                actions.Children.Add(leftButtons);
             }
 
-            Rectangle area = Screen.PrimaryScreen.WorkingArea;
-            Location = new Point(area.Right - Width - 18, area.Bottom - Height - 18);
+            dismissButton = CreateButton(
+                "知道了 · 10s",
+                primaryBg, primaryHover, primaryPress,
+                WpfMedia.Brushes.White,
+                WpfMedia.Brushes.Transparent,
+                98, 30, 6,
+                Wpf.FontWeights.SemiBold,
+                new Wpf.Thickness(12, 0, 12, 0),
+                "Microsoft YaHei UI", 12);
+            dismissButton.Click += (s, e) => Dismiss();
+            WpfControls.DockPanel.SetDock(dismissButton, WpfControls.Dock.Right);
+            actions.Children.Add(dismissButton);
 
-            countdown.Tick += (sender, e) => {
-                if (closing || IsDisposed || dismissButton.IsDisposed) {
+            stack.Children.Add(actions);
+            rootBorder.Child = stack;
+            Content = rootBorder;
+
+            PositionBottomRight();
+
+            SourceInitialized += (s, e) => {
+                IntPtr hwnd = new WpfInterop.WindowInteropHelper(this).Handle;
+                var src = WpfInterop.HwndSource.FromHwnd(hwnd);
+                if (src != null && src.CompositionTarget != null) {
+                    src.CompositionTarget.BackgroundColor = WpfMedia.Colors.Transparent;
+                    double dpiScale = src.CompositionTarget.TransformToDevice.M11;
+                    WpfMedia.TextOptions.SetTextFormattingMode(this,
+                        dpiScale < 1.5 ? WpfMedia.TextFormattingMode.Display : WpfMedia.TextFormattingMode.Ideal);
+                }
+                int ex = GetWindowLong(hwnd, GWL_EXSTYLE);
+                SetWindowLong(hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW);
+
+                bool dwmRounded = false;
+                bool frosted = false;
+                try {
+                    int darkFlag = dark ? 1 : 0;
+                    DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref darkFlag, sizeof(int));
+
+                    int pref = DWMWCP_ROUND;
+                    dwmRounded = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref pref, sizeof(int)) == 0;
+
+                    var margins = new DwmMargins { Left = -1, Right = -1, Top = -1, Bottom = -1 };
+                    int backdrop = DWMSBT_TRANSIENTWINDOW;
+                    frosted = DwmExtendFrameIntoClientArea(hwnd, ref margins) == 0
+                        && DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, ref backdrop, sizeof(int)) == 0;
+                    if (!frosted) {
+                        uint legacyTint = dark ? 0xCC181A20u : 0xD8FAFBFDu;
+                        frosted = DwmExtendFrameIntoClientArea(hwnd, ref margins) == 0
+                            && EnableLegacyAcrylicBlur(hwnd, legacyTint);
+                        if (frosted) rootBorder.Background = WpfMedia.Brushes.Transparent;
+                    }
+                } catch {
+                    // Fall back to solid high-contrast card on older Windows versions.
+                }
+                if (!frosted) {
+                    rootBorder.Background = dark ? FrozenBrush(255, 26, 28, 35) : FrozenBrush(255, 250, 251, 254);
+                    rootBorder.BorderBrush = dark ? FrozenBrush(75, 255, 255, 255) : FrozenBrush(95, 148, 163, 184);
+                    rootBorder.BorderThickness = new Wpf.Thickness(1);
+                }
+                if (!dwmRounded) {
+                    rootBorder.CornerRadius = new Wpf.CornerRadius(8);
+                }
+            };
+
+            Loaded += (s, e) => PositionBottomRight();
+
+            countdown = new WpfThreading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+            countdown.Tick += (s, e) => {
+                if (closing || IsClosed) {
                     countdown.Stop();
                     return;
                 }
-                bool hovered = dropdownOpen || ClientRectangle.Contains(PointToClient(Cursor.Position));
-                double targetOpacity = hovered ? hoverOpacity : baseOpacity;
-                if (Math.Abs(Opacity - targetOpacity) > 0.01) Opacity = targetOpacity;
-                if (hovered) return;
+                if (dropdownOpen || IsCursorInside()) return;
                 remainingTicks--;
                 if (remainingTicks <= 0) {
                     Dismiss();
                 } else {
                     int sec = (int)Math.Ceiling(remainingTicks / 4.0);
-                    dismissButton.SetLabel("知道了 · " + sec + "s");
+                    dismissButton.Content = "知道了 · " + sec + "s";
                 }
             };
             countdown.Start();
         }
 
-        protected override void OnFormClosing(FormClosingEventArgs e)
+        protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
         {
             closing = true;
             countdown.Stop();
-            base.OnFormClosing(e);
+            if (durationMenu != null) durationMenu.IsOpen = false;
+            base.OnClosing(e);
         }
 
-        protected override void OnPaint(PaintEventArgs e)
+        protected override void OnClosed(EventArgs e)
         {
-            base.OnPaint(e);
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-
-            // Clean header: QuotaGuard + severity pill (no Q icon, no dot)
-            SizeF brandSizeF = g.MeasureString("QuotaGuard", brandFont);
-            int brandWidth = (int)Math.Ceiling(brandSizeF.Width) + 4;
-            using (var titleBrush = new SolidBrush(Color.FromArgb(255, titleColor.R, titleColor.G, titleColor.B)))
-            using (var leftCenter = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap }) {
-                g.DrawString("QuotaGuard", brandFont, titleBrush, new RectangleF(18, 12, brandWidth, 24), leftCenter);
-            }
-
-            SizeF badgeSizeF = g.MeasureString(badgeText, badgeFont);
-            var badgeRect = new Rectangle(18 + brandWidth + 6, 14, (int)Math.Ceiling(badgeSizeF.Width) + 14, 20);
-            using (var badgePath = RoundedRect(badgeRect, 10))
-            using (var pillBrush = new SolidBrush(badgeBg)) {
-                g.FillPath(pillBrush, badgePath);
-            }
-            using (var badgeBrush = new SolidBrush(Color.FromArgb(255, badgeFg.R, badgeFg.G, badgeFg.B)))
-            using (var center = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap }) {
-                g.DrawString(badgeText, badgeFont, badgeBrush, badgeRect, center);
-            }
-
-            if (metricText.Length > 0) {
-                using (var metricBrush = new SolidBrush(Color.FromArgb(255, accent.R, accent.G, accent.B)))
-                using (var rightCenter = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap }) {
-                    g.DrawString(metricText, metricFont, metricBrush, new RectangleF(296, 10, 100, 28), rightCenter);
-                }
-            }
-
-            using (var summaryBrush = new SolidBrush(Color.FromArgb(255, summaryColor.R, summaryColor.G, summaryColor.B)))
-            using (var leftEllipsis = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap }) {
-                g.DrawString(summaryText, summaryFont, summaryBrush, new RectangleF(18, 44, 408, 22), leftEllipsis);
-            }
-
-            using (var detailBrush = new SolidBrush(Color.FromArgb(255, detailColor.R, detailColor.G, detailColor.B)))
-            using (var wrap = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Near, Trimming = StringTrimming.EllipsisWord }) {
-                g.DrawString(detailText, detailFont, detailBrush, new RectangleF(18, 69, 408, 34), wrap);
-            }
-
-            // Subtle glass rim border (no bottom progress bar)
-            using (var borderPath = RoundedRect(new Rectangle(0, 0, ClientSize.Width - 1, ClientSize.Height - 1), 8))
-            using (var borderPen = new Pen(cardBorder, 1)) {
-                g.DrawPath(borderPen, borderPath);
-            }
-        }
-
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing) {
-                countdown.Dispose();
-                tip.Dispose();
-                if (durationMenu != null) durationMenu.Dispose();
-                brandFont.Dispose();
-                badgeFont.Dispose();
-                metricFont.Dispose();
-                summaryFont.Dispose();
-                detailFont.Dispose();
-                buttonFont.Dispose();
-                closeFont.Dispose();
-            }
-            base.Dispose(disposing);
+            IsClosed = true;
+            closing = true;
+            countdown.Stop();
+            base.OnClosed(e);
         }
     }
 
@@ -656,10 +798,16 @@ internal sealed class QuotaGuardTray : ApplicationContext
     private readonly Process worker = new Process();
     private readonly string pauseFile;
     private readonly string muteFile;
+    private const uint WM_NULL = 0x0000;
+    private static readonly MethodInfo NotifyIconShowContextMenu =
+        typeof(NotifyIcon).GetMethod("ShowContextMenu", BindingFlags.Instance | BindingFlags.NonPublic);
+
     private AlertCard activeCard;
     private Process client;
     private Reading current;
     private Color color;
+    private int menuClosedTick;
+    private bool hasMenuClosed;
     private bool closing;
 
     [DllImport("user32.dll")]
@@ -798,8 +946,24 @@ internal sealed class QuotaGuardTray : ApplicationContext
 
     private void CloseActiveCard()
     {
-        if (activeCard != null && !activeCard.IsDisposed) activeCard.Close();
+        if (activeCard != null && !activeCard.IsClosed) activeCard.CloseImmediately();
         activeCard = null;
+    }
+
+    private void ShowTrayMenu()
+    {
+        if (NotifyIconShowContextMenu != null) {
+            try {
+                NotifyIconShowContextMenu.Invoke(tray, null);
+                return;
+            } catch {
+                // Fall back to explicit Win32 foregrounding below.
+            }
+        }
+        IntPtr handle = menu.Handle;
+        SetForegroundWindow(handle);
+        menu.Show(Cursor.Position);
+        PostMessage(handle, WM_NULL, IntPtr.Zero, IntPtr.Zero);
     }
 
     private static string FormatReset(long? resetMs, long nowMs)
@@ -829,19 +993,13 @@ internal sealed class QuotaGuardTray : ApplicationContext
         if (reading.limiting != null) {
             summary = reading.limiting.label + "额度 · " + FormatReset(reading.limiting.reset, now);
         }
-        double wrapUp = reading.wrapUp > 0 ? reading.wrapUp : 10;
-        string detail = level == "critical"
-            ? "额度紧张，建议及时保存进度。Codex 可结合剩余工作和重置时间决定是否继续。"
-            : level == "low"
-            ? "建议提前安排可恢复的检查点。Codex 会在适用的工具完成事件收到额度提示。"
-            : "剩余 " + wrapUp + "% 时将提示 Codex 评估剩余工作。可选择仅免打扰或暂不工作，到期自动恢复。";
         bool canControl = !String.IsNullOrEmpty(reading.muteId) && reading.limiting != null && reading.limiting.reset.HasValue;
         string targetId = reading.muteId;
         long targetReset = canControl ? reading.limiting.reset.Value : 0;
-        activeCard = new AlertCard(level, metric, summary, detail, canControl,
+        activeCard = new AlertCard(level, metric, summary, canControl,
             durationMs => SetSuppress(targetId, targetReset, "alerts", durationMs),
             durationMs => SetSuppress(targetId, targetReset, "paused", durationMs));
-        activeCard.FormClosed += (sender, e) => {
+        activeCard.Closed += (sender, e) => {
             if (activeCard == sender) activeCard = null;
         };
         activeCard.Show();
@@ -1026,9 +1184,21 @@ internal sealed class QuotaGuardTray : ApplicationContext
             }
         });
         menu.Opening += (sender, e) => { RefreshStatus(); UpdateMuteMenu(); };
+        menu.Closed += (sender, e) => {
+            menuClosedTick = Environment.TickCount;
+            hasMenuClosed = true;
+        };
         tray.ContextMenuStrip = menu;
         tray.MouseClick += (sender, e) => {
-            if (e.Button == MouseButtons.Left) menu.Show(Cursor.Position);
+            if (e.Button != MouseButtons.Left) return;
+            if (menu.Visible) {
+                menu.Close();
+                return;
+            }
+            if (hasMenuClosed && unchecked(Environment.TickCount - menuClosedTick) < 250) {
+                return;
+            }
+            ShowTrayMenu();
         };
         ShowState(Color.SteelBlue, "正在启动");
         tray.Visible = true;
@@ -1062,11 +1232,27 @@ internal sealed class QuotaGuardTray : ApplicationContext
         base.Dispose(disposing);
     }
 
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetProcessDpiAwarenessContext(IntPtr value);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetProcessDPIAware();
+
+    private static void EnableDpiAwareness()
+    {
+        try {
+            if (SetProcessDpiAwarenessContext(new IntPtr(-4)) != IntPtr.Zero) return;
+        } catch {
+        }
+        try { SetProcessDPIAware(); } catch { }
+    }
+
     [STAThread]
     private static int Main(string[] args)
     {
         if (args.Length != 3) return 2;
         try {
+            EnableDpiAwareness();
             string pause = Path.Combine(args[2], "quota-guard", "paused");
             string mute = Path.Combine(args[2], "quota-guard", "mute.json");
             DateTime pausedAt = File.Exists(pause) ? File.GetLastWriteTimeUtc(pause) : DateTime.MinValue;
