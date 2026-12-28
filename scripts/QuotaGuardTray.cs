@@ -77,6 +77,27 @@ internal sealed class QuotaGuardTray : ApplicationContext
         }
     }
 
+    private sealed class ModeOption
+    {
+        public string Key;
+        public string ShortLabel;
+        public string MenuLabel;
+        public string Description;
+        public ModeOption(string key, string shortLabel, string menuLabel, string description)
+        {
+            Key = key;
+            ShortLabel = shortLabel;
+            MenuLabel = menuLabel;
+            Description = description;
+        }
+    }
+
+    private static readonly ModeOption[] ModeOptions = new ModeOption[] {
+        new ModeOption("remind", "提醒模式", "提醒模式（仅同步额度，不干预节奏）", "仅向模型同步剩余额度与趋势，不催促收尾"),
+        new ModeOption("default", "默认模式", "默认模式（避免新开，临界优先收尾）", "低额度避免新开大阶段，临界优先安全收尾并告知用户"),
+        new ModeOption("block", "尝试阻止", "尝试阻止（临界时强约束立即收尾）", "低额度仅完成当前最小步，临界强指令停手收尾并交接"),
+    };
+
     private static readonly DurationOption[] DurationOptions = new DurationOption[] {
         new DurationOption("直到重置", "直到下次重置（默认）", 0),
         new DurationOption("30 分钟", "30 分钟后自动恢复", 30L * 60000),
@@ -154,6 +175,7 @@ internal sealed class QuotaGuardTray : ApplicationContext
         private readonly WpfControls.ContextMenu durationMenu;
         private readonly WpfThreading.DispatcherTimer countdown;
         private int remainingTicks = TotalSeconds * 4;
+        private int lastDisplayedSeconds = TotalSeconds;
         private int selectedDurationIndex;
         private bool dropdownOpen;
         private bool closing;
@@ -763,7 +785,10 @@ internal sealed class QuotaGuardTray : ApplicationContext
                     Dismiss();
                 } else {
                     int sec = (int)Math.Ceiling(remainingTicks / 4.0);
-                    dismissButton.Content = "知道了 · " + sec + "s";
+                    if (sec != lastDisplayedSeconds) {
+                        lastDisplayedSeconds = sec;
+                        dismissButton.Content = "知道了 · " + sec + "s";
+                    }
                 }
             };
             countdown.Start();
@@ -791,6 +816,7 @@ internal sealed class QuotaGuardTray : ApplicationContext
     private readonly ToolStripMenuItem health = new ToolStripMenuItem();
     private readonly ToolStripMenuItem balance = new ToolStripMenuItem();
     private readonly ToolStripMenuItem sampled = new ToolStripMenuItem();
+    private readonly ToolStripMenuItem modeItem = new ToolStripMenuItem("模型干预模式");
     private readonly ToolStripMenuItem muteItem = new ToolStripMenuItem("提醒控制");
     private readonly Timer timer = new Timer { Interval = 2000 };
     private readonly ConcurrentQueue<string> messages = new ConcurrentQueue<string>();
@@ -798,6 +824,7 @@ internal sealed class QuotaGuardTray : ApplicationContext
     private readonly Process worker = new Process();
     private readonly string pauseFile;
     private readonly string muteFile;
+    private readonly string settingsFile;
     private const uint WM_NULL = 0x0000;
     private static readonly MethodInfo NotifyIconShowContextMenu =
         typeof(NotifyIcon).GetMethod("ShowContextMenu", BindingFlags.Instance | BindingFlags.NonPublic);
@@ -813,11 +840,14 @@ internal sealed class QuotaGuardTray : ApplicationContext
     [DllImport("user32.dll")]
     private static extern bool DestroyIcon(IntPtr handle);
 
-    private void ShowState(Color next, string title)
+    private void ShowState(Color next, string title, string nextBalance)
     {
-        health.Text = "QuotaGuard · " + title;
-        string tooltip = health.Text + (balance.Text.Length > 0 ? "\n" + balance.Text : "");
-        tray.Text = tooltip.Length > 63 ? tooltip.Substring(0, 63) : tooltip;
+        string nextHealth = "QuotaGuard · " + title;
+        if (health.Text != nextHealth) health.Text = nextHealth;
+        if (balance.Text != nextBalance) balance.Text = nextBalance;
+        string tooltip = nextHealth + (nextBalance.Length > 0 ? "\n" + nextBalance : "");
+        string clipped = tooltip.Length > 63 ? tooltip.Substring(0, 63) : tooltip;
+        if (tray.Text != clipped) tray.Text = clipped;
         if (color == next) return;
         using (var image = new Bitmap(32, 32))
         using (var drawing = Graphics.FromImage(image))
@@ -1005,6 +1035,72 @@ internal sealed class QuotaGuardTray : ApplicationContext
         activeCard.Show();
     }
 
+    private string ReadAdvisoryMode()
+    {
+        try {
+            if (!File.Exists(settingsFile)) return "default";
+            var map = json.Deserialize<Dictionary<string, object>>(File.ReadAllText(settingsFile, Encoding.UTF8));
+            object raw;
+            if (map != null && map.TryGetValue("advisoryMode", out raw) && raw is string) {
+                string val = (string)raw;
+                foreach (var opt in ModeOptions) {
+                    if (opt.Key == val) return val;
+                }
+            }
+        } catch (Exception) {
+            // Missing or unreadable settings fall back to default mode.
+        }
+        return "default";
+    }
+
+    private void SetAdvisoryMode(string mode)
+    {
+        Dictionary<string, object> map;
+        try {
+            if (File.Exists(settingsFile)) {
+                map = json.Deserialize<Dictionary<string, object>>(File.ReadAllText(settingsFile, Encoding.UTF8));
+                if (map == null) map = new Dictionary<string, object>();
+            } else {
+                map = new Dictionary<string, object>();
+            }
+        } catch (Exception error) {
+            MessageBox.Show("无法解析现有配置文件：" + error.Message, "无法保存模式设置", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+        map["advisoryMode"] = mode;
+        string dir = Path.GetDirectoryName(settingsFile);
+        if (!String.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        string temp = settingsFile + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try {
+            File.WriteAllText(temp, json.Serialize(map), new UTF8Encoding(false));
+            if (File.Exists(settingsFile)) File.Replace(temp, settingsFile, null);
+            else File.Move(temp, settingsFile);
+            UpdateModeMenu();
+        } catch (Exception error) {
+            MessageBox.Show(error.Message, "无法保存模式设置", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        } finally {
+            try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+        }
+    }
+
+    private void UpdateModeMenu()
+    {
+        while (modeItem.DropDownItems.Count > 0) modeItem.DropDownItems[0].Dispose();
+        string active = ReadAdvisoryMode();
+        string activeShort = "默认模式";
+        foreach (var opt in ModeOptions) {
+            if (opt.Key == active) activeShort = opt.ShortLabel;
+            string key = opt.Key;
+            var item = new ToolStripMenuItem(opt.MenuLabel) {
+                Checked = (opt.Key == active),
+                ToolTipText = opt.Description
+            };
+            item.Click += (sender, e) => SetAdvisoryMode(key);
+            modeItem.DropDownItems.Add(item);
+        }
+        modeItem.Text = "模型干预模式 · " + activeShort;
+    }
+
     private void UpdateMuteMenu()
     {
         while (muteItem.DropDownItems.Count > 0) muteItem.DropDownItems[0].Dispose();
@@ -1060,10 +1156,9 @@ internal sealed class QuotaGuardTray : ApplicationContext
             }
         }
         if (worker.HasExited) {
-            balance.Text = "";
-            muteItem.Enabled = false;
+            if (muteItem.Enabled) muteItem.Enabled = false;
             CloseActiveCard();
-            ShowState(Color.Firebrick, "监控已退出，请检查登录和配置");
+            ShowState(Color.Firebrick, "监控已退出，请检查登录和配置", "");
             return;
         }
         string line;
@@ -1075,21 +1170,23 @@ internal sealed class QuotaGuardTray : ApplicationContext
         }
         if (current == null) return;
         long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        muteItem.Enabled = false;
-        sampled.Text = "上次采样 " + DateTimeOffset.FromUnixTimeMilliseconds(current.sampledAt).LocalDateTime.ToString("MM-dd HH:mm:ss");
-        balance.Text = "";
+        string nextSampled = "上次采样 " + DateTimeOffset.FromUnixTimeMilliseconds(current.sampledAt).LocalDateTime.ToString("MM-dd HH:mm:ss");
+        if (sampled.Text != nextSampled) sampled.Text = nextSampled;
         if (now >= current.validUntil || now < current.sampledAt) {
-            ShowState(Color.DarkOrange, "运行中，数据已过期");
+            if (muteItem.Enabled) muteItem.Enabled = false;
+            ShowState(Color.DarkOrange, "运行中，数据已过期", "");
         } else if (current.state != "ok" || current.windows == null || current.windows.Length == 0) {
-            ShowState(Color.Firebrick, current.state == "unavailable" ? "额度不可用，请检查登录" : "读取失败，等待重试");
+            if (muteItem.Enabled) muteItem.Enabled = false;
+            ShowState(Color.Firebrick, current.state == "unavailable" ? "额度不可用，请检查登录" : "读取失败，等待重试", "");
         } else {
             var labels = new System.Collections.Generic.List<string>();
             foreach (var window in current.windows) {
                 if (window.reset == null || window.reset > now) labels.Add(window.label);
             }
-            balance.Text = String.Join("  ·  ", labels);
+            string nextBalance = String.Join("  ·  ", labels);
             if (labels.Count == 0) {
-                ShowState(Color.DarkOrange, "等待重置后的新数据");
+                if (muteItem.Enabled) muteItem.Enabled = false;
+                ShowState(Color.DarkOrange, "等待重置后的新数据", "");
                 return;
             }
             var record = ReadMute();
@@ -1097,16 +1194,18 @@ internal sealed class QuotaGuardTray : ApplicationContext
             bool muted = TryGetAlertMutedUntil(record, current.muteId, current.limiting == null ? null : current.limiting.reset, now, out unusedUntil);
             int pausedCount = 0;
             int quietCount = 0;
+            bool nextMuteEnabled = false;
             foreach (var window in current.windows) {
                 if (String.IsNullOrEmpty(window.muteId) || !(window.reset > now)) continue;
-                muteItem.Enabled = true;
+                nextMuteEnabled = true;
                 if (TryGetGuardPausedUntil(record, window.muteId, window.reset, now, out unusedUntil)) pausedCount++;
                 else if (TryGetAlertMutedUntil(record, window.muteId, window.reset, now, out unusedUntil)) quietCount++;
             }
+            if (muteItem.Enabled != nextMuteEnabled) muteItem.Enabled = nextMuteEnabled;
             string statusTitle = pausedCount > 0 ? "监控中 · " + pausedCount + " 个窗口已暂停"
                 : quietCount > 0 ? "监控中 · " + quietCount + " 个窗口免打扰"
                 : "监控中";
-            ShowState(current.level == "normal" ? Color.SeaGreen : Color.DarkOrange, statusTitle);
+            ShowState(current.level == "normal" ? Color.SeaGreen : Color.DarkOrange, statusTitle, nextBalance);
             if (alert && !muted && current.limiting != null && !(current.limiting.reset <= now)) ShowAlertCard(current, now);
         }
     }
@@ -1160,11 +1259,12 @@ internal sealed class QuotaGuardTray : ApplicationContext
         return null;
     }
 
-    private QuotaGuardTray(string[] args, Process active, string pausePath, string mutePath)
+    private QuotaGuardTray(string[] args, Process active, string pausePath, string mutePath, string settingsPath)
     {
         client = active;
         pauseFile = pausePath;
         muteFile = mutePath;
+        settingsFile = settingsPath;
         worker.StartInfo = new ProcessStartInfo {
             FileName = args[0],
             Arguments = QuotePath(args[1]) + " run " + QuotePath(args[2]) + " --tray",
@@ -1175,7 +1275,8 @@ internal sealed class QuotaGuardTray : ApplicationContext
         worker.Start();
         worker.BeginOutputReadLine();
         muteItem.Enabled = false;
-        menu.Items.AddRange(new ToolStripItem[] { health, balance, sampled, new ToolStripSeparator(), muteItem });
+        UpdateModeMenu();
+        menu.Items.AddRange(new ToolStripItem[] { health, balance, sampled, new ToolStripSeparator(), modeItem, muteItem });
         menu.Items.Add("退出监控…", null, (sender, e) => {
             if (MessageBox.Show("本次暂停监控。新启动 Codex 后将自动恢复。", "退出 QuotaGuard？",
                 MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes) {
@@ -1183,7 +1284,7 @@ internal sealed class QuotaGuardTray : ApplicationContext
                 ExitThread();
             }
         });
-        menu.Opening += (sender, e) => { RefreshStatus(); UpdateMuteMenu(); };
+        menu.Opening += (sender, e) => { RefreshStatus(); UpdateModeMenu(); UpdateMuteMenu(); };
         menu.Closed += (sender, e) => {
             menuClosedTick = Environment.TickCount;
             hasMenuClosed = true;
@@ -1200,7 +1301,7 @@ internal sealed class QuotaGuardTray : ApplicationContext
             }
             ShowTrayMenu();
         };
-        ShowState(Color.SteelBlue, "正在启动");
+        ShowState(Color.SteelBlue, "正在启动", "");
         tray.Visible = true;
         timer.Tick += (sender, e) => RefreshStatus();
         timer.Start();
@@ -1255,11 +1356,12 @@ internal sealed class QuotaGuardTray : ApplicationContext
             EnableDpiAwareness();
             string pause = Path.Combine(args[2], "quota-guard", "paused");
             string mute = Path.Combine(args[2], "quota-guard", "mute.json");
+            string settings = Path.Combine(args[2], "quota-guard", "settings.json");
             DateTime pausedAt = File.Exists(pause) ? File.GetLastWriteTimeUtc(pause) : DateTime.MinValue;
             Process active = FindClient(0, pausedAt);
             if (active == null) return 0;
             Application.EnableVisualStyles();
-            using (var app = new QuotaGuardTray(args, active, pause, mute)) Application.Run(app);
+            using (var app = new QuotaGuardTray(args, active, pause, mute, settings)) Application.Run(app);
             return 0;
         } catch (Exception error) {
             MessageBox.Show(error.Message, "Codex Quota Guard", MessageBoxButtons.OK, MessageBoxIcon.Error);

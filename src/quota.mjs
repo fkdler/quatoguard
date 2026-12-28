@@ -1,5 +1,7 @@
 import { key, readJson } from './storage.mjs';
 
+export const advisoryModes = ['remind', 'default', 'block'];
+
 export const defaults = {
   warnRemaining: 20,
   wrapUpRemaining: 10,
@@ -10,6 +12,7 @@ export const defaults = {
   retentionDays: 14,
   codexExecutable: null,
   notifications: true,
+  advisoryMode: 'default',
 };
 
 export function readSettings(path) {
@@ -27,6 +30,9 @@ export function readSettings(path) {
   }
   if (!Number.isInteger(settings.retentionDays) || settings.retentionDays < 1 || settings.retentionDays > 365) {
     throw new Error('retentionDays must be an integer from 1 through 365.');
+  }
+  if (!advisoryModes.includes(settings.advisoryMode)) {
+    throw new Error(`advisoryMode must be one of: ${advisoryModes.join(', ')}.`);
   }
   return settings;
 }
@@ -183,17 +189,29 @@ export function quotaSummary(decision) {
   return `Codex Quota Guard${plan} sampled ${new Date(decision.sampledAt).toISOString()}. ${windows.join(' ')}`;
 }
 
-export function advisory(decision, event) {
+export function advisory(decision, event, mode = 'default') {
   const info = [quotaSummary(decision)];
   const changes = decision.windows.filter(window => window.trend)
     .map(({ minutes, trend }) => `${windowLabel(minutes)}: down ${trend.drop} percentage points over ~${trend.minutes} min`);
   info.push(changes.length ? `Account-wide changes (may include other sessions): ${changes.join(', ')}.`
     : 'Recent usage trend unknown.');
   if (event === 'PostToolUse') {
-    if (decision.level === 'low') {
-      info.push('[Quota Guard - Low Quota] Consider the remaining work, reset time and usage trend when choosing a recoverable checkpoint. For longer tasks, a brief progress update can help the user resume if interrupted.');
-    } else if (decision.level === 'critical') {
-      info.push('[Quota Guard - Critical Quota] An interruption may be imminent. Prioritize a recoverable checkpoint. Use the original goal, remaining steps and reset time to decide whether to continue or pause. If pausing, summarize progress, unfinished work, running tasks and how to resume.');
+    if (mode === 'remind') {
+      if (decision.level === 'critical') {
+        info.push('[Quota Guard - Critical Quota] An interruption may be imminent. Keep work in a recoverable state if possible.');
+      }
+    } else if (mode === 'block') {
+      if (decision.level === 'low') {
+        info.push('[Quota Guard - Low Quota] The user prefers landing at a clean, recoverable checkpoint over risking an abrupt mid-turn cutoff. Avoid starting new major phases or broad work; finish only the current small, coherent step and prepare to wrap up. When wrapping up, briefly note that you received a Quota Guard alert (with remaining quota), explain your wrap-up plan, and summarize completed work, unfinished steps, running tasks and how to resume.');
+      } else if (decision.level === 'critical') {
+        info.push('[Quota Guard - Critical Quota] Quota is critically low and the session may stop abruptly without a handoff. Unless the user explicitly asked in this turn to push through low quota, stop starting new work or non-essential tool calls, finish only minimal cleanup for a safe state, and end this turn now. In your handoff, state that you received a Quota Guard alert (with remaining quota and reset time), what wrap-up cleanup you performed, completed work, unfinished steps, running tasks and how to resume.');
+      }
+    } else {
+      if (decision.level === 'low') {
+        info.push('[Quota Guard - Low Quota] Avoid starting new major phases or broad work. Focus on landing the current work at a clean, recoverable checkpoint based on remaining work, reset time and usage trend. For longer tasks, a brief progress update can help the user resume if interrupted. When you begin wrapping up because of quota, briefly tell the user you received a Quota Guard alert (with remaining quota) and how you plan to wrap up.');
+      } else if (decision.level === 'critical') {
+        info.push('[Quota Guard - Critical Quota] An interruption may be imminent. Prioritize wrapping up at a safe, recoverable checkpoint. Avoid starting new steps; only finish minimal remaining work if the current goal is nearly complete, otherwise pause cleanly. When wrapping up or pausing because of quota, briefly tell the user you received a Quota Guard alert (with remaining quota and reset time), state your wrap-up plan or current checkpoint, and summarize completed work, unfinished steps, running tasks and how to resume.');
+      }
     }
   }
   return info.join(' ');

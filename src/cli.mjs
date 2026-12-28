@@ -72,8 +72,8 @@ async function main() {
       const eligibleHooks = alertDecision(decision, settings, status?.accountKey, paths.mute, now, 'hook');
       const muted = Boolean(decision && eligibleAlerts?.windows.length !== decision.windows.length);
       const paused = Boolean(decision && eligibleHooks?.windows.length !== decision.windows.length);
-      print(status ? { ...status, freshness: now < status.validUntil ? 'current' : 'expired', decision, muted, paused, eligible: eligibleAlerts }
-        : { state: 'unavailable', reason: 'The background monitor has not saved an account sample yet.' });
+      print(status ? { ...status, freshness: now < status.validUntil ? 'current' : 'expired', advisoryMode: settings.advisoryMode, decision, muted, paused, eligible: eligibleAlerts }
+        : { state: 'unavailable', advisoryMode: settings.advisoryMode, reason: 'The background monitor has not saved an account sample yet.' });
       return;
     }
     case 'recover': {

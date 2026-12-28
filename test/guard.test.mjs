@@ -8,7 +8,7 @@ import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { defaults, assess, advisory, alertDecision, isAlertMuted, isGuardPaused, isMuted, muteId, observeUsage, quotaSummary } from '../src/quota.mjs';
+import { defaults, assess, advisory, alertDecision, isAlertMuted, isGuardPaused, isMuted, muteId, observeUsage, quotaSummary, readSettings } from '../src/quota.mjs';
 import { handleHook } from '../src/hooks.mjs';
 import { runMonitor, sample, shouldNotify } from '../src/monitor.mjs';
 import { readJson, statePaths, writeJson } from '../src/storage.mjs';
@@ -35,9 +35,9 @@ test('quota context reports both windows and distinguishes facts from tiered wra
   const summary = quotaSummary(decision);
   assert.match(summary, /plus.*14:00:00.*5-hour window: 8%.*15:00:00.*weekly window: 65%.*2026-12-26/);
   assert.equal(advisory(decision, 'UserPromptSubmit'), summary + ' Recent usage trend unknown.');
-  assert.match(advisory(decision, 'PostToolUse'), /\[Quota Guard - Low Quota\].*recoverable checkpoint.*progress update/i);
+  assert.match(advisory(decision, 'PostToolUse'), /\[Quota Guard - Low Quota\].*avoid starting new major phases.*recoverable checkpoint.*progress update.*Quota Guard alert.*wrap up/is);
   const critical = assess(snapshot(0, 4), defaults, baseTime);
-  assert.match(advisory(critical, 'PostToolUse'), /\[Quota Guard - Critical Quota\].*recoverable checkpoint.*decide whether to continue or pause/i);
+  assert.match(advisory(critical, 'PostToolUse'), /\[Quota Guard - Critical Quota\].*prioritize wrapping up.*avoid starting new steps.*pause cleanly.*Quota Guard alert/is);
   const afterReset = assess({ ...status, validUntil: baseTime + 4_000_000 }, defaults, baseTime + 3_600_001);
   assert.doesNotMatch(quotaSummary(afterReset), /5-hour/);
   assert.equal(afterReset.level, 'normal');
@@ -102,6 +102,61 @@ test('a single turn escalates from low to critical milestones without swallowing
     assert.match(toolNotice.hookSpecificOutput.additionalContext, new RegExp(`\\[Quota Guard - ${label}\\]`));
     assert.equal(handleHook(paths, { ...input, turn_id: turnId, hook_event_name: 'PostToolUse' }, baseTime), undefined);
   }
+});
+
+test('advisory modes switch cleanly and hot-reload mid-turn via settings.json', t => {
+  const { home, paths } = sandbox(t);
+  const lowDecision = assess(snapshot(0, 8), defaults, baseTime);
+  const criticalDecision = assess(snapshot(0, 4), defaults, baseTime);
+
+  // remind mode: facts-only at low, minimal heads-up at critical without telling the model to pause or mention QG.
+  assert.equal(advisory(lowDecision, 'PostToolUse', 'remind'), quotaSummary(lowDecision) + ' Recent usage trend unknown.');
+  const remindCritical = advisory(criticalDecision, 'PostToolUse', 'remind');
+  assert.match(remindCritical, /\[Quota Guard - Critical Quota\].*recoverable state/i);
+  assert.doesNotMatch(remindCritical, /pause|end this turn|tell the user/i);
+
+  // default mode: avoids new major phases at low, prioritizes safe wrap-up at critical, and reports QG alert when wrapping up/pausing.
+  const defaultLow = advisory(lowDecision, 'PostToolUse', 'default');
+  assert.match(defaultLow, /avoid starting new major phases.*recoverable checkpoint.*begin wrapping up.*Quota Guard alert/i);
+  assert.doesNotMatch(defaultLow, /end this turn|stop starting|while continuing normally/i);
+  const defaultCritical = advisory(criticalDecision, 'PostToolUse', 'default');
+  assert.match(defaultCritical, /prioritize wrapping up.*avoid starting new steps.*pause cleanly.*Quota Guard alert/i);
+  assert.doesNotMatch(defaultCritical, /end this turn|stop starting/i);
+
+  // block mode: strong wrap-up instruction at low and attempt-to-stop at critical.
+  const blockLow = advisory(lowDecision, 'PostToolUse', 'block');
+  assert.match(blockLow, /the user prefers landing at a clean.*finish only the current small.*Quota Guard alert/i);
+  const blockCritical = advisory(criticalDecision, 'PostToolUse', 'block');
+  assert.match(blockCritical, /stop starting new work.*end this turn now.*Quota Guard alert/i);
+
+  // Invalid mode is rejected by readSettings.
+  writeJson(paths.settings, { advisoryMode: 'invalid' });
+  assert.throws(() => readSettings(paths.settings), /advisoryMode/);
+
+  // Hot-reload mid-turn: switching settings.json from remind -> default -> block delivers updated guidance on next PostToolUse.
+  const input = { hook_event_name: 'PostToolUse', session_id: 'session', turn_id: 'hot-switch' };
+  writeJson(paths.status, snapshot(0, 8));
+  writeJson(paths.settings, { advisoryMode: 'remind' });
+  const r1 = handleHook(paths, input, baseTime).hookSpecificOutput.additionalContext;
+  assert.doesNotMatch(r1, /\[Quota Guard -/);
+  assert.equal(handleHook(paths, input, baseTime), undefined);
+
+  writeJson(paths.settings, { advisoryMode: 'default' });
+  const r2 = handleHook(paths, input, baseTime).hookSpecificOutput.additionalContext;
+  assert.match(r2, /\[Quota Guard - Low Quota\].*focus on landing the current work/i);
+  assert.equal(handleHook(paths, input, baseTime), undefined);
+
+  writeJson(paths.settings, { advisoryMode: 'block' });
+  const r3 = handleHook(paths, input, baseTime).hookSpecificOutput.additionalContext;
+  assert.match(r3, /\[Quota Guard - Low Quota\].*the user prefers landing at a clean/i);
+  assert.equal(handleHook(paths, input, baseTime), undefined);
+
+  // status command reports the active advisoryMode.
+  const statusNow = snapshot(0, 8);
+  statusNow.sampledAt = Date.now();
+  statusNow.validUntil = statusNow.sampledAt + 60_000;
+  writeJson(paths.status, statusNow);
+  assert.equal(JSON.parse(command(home, 'status')).advisoryMode, 'block');
 });
 
 test('window mute silences advisories until reset, unmute, account switch, or another window limits', t => {

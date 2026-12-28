@@ -56,10 +56,14 @@ export function handleHook(paths, input, now = Date.now()) {
   const decision = alertDecision(assess(status, settings, now), settings, status?.accountKey, paths.mute, now, 'hook');
   if (!decision || decision.level === 'normal') return;
   const { level, limiting } = decision;
+  const mode = settings.advisoryMode;
   // A long turn can pass several useful checkpoints within the same critical band.
   const milestone = level === 'critical' ? [0, 1, 3].find(value => limiting.remaining <= value) : undefined;
-  // Keep facts-only UserPromptSubmit notices from suppressing PostToolUse wrap-up guidance.
-  const kind = event === 'PostToolUse' && ['low', 'critical'].includes(level) ? 'guidance' : 'facts';
+  // Keep facts-only UserPromptSubmit notices from suppressing PostToolUse wrap-up guidance,
+  // and include the active mode so hot-switching modes in the tray takes effect immediately.
+  const hasGuidance = event === 'PostToolUse'
+    && ((mode === 'remind' && level === 'critical') || (mode !== 'remind' && ['low', 'critical'].includes(level)));
+  const kind = hasGuidance ? `guidance:${mode}` : 'facts';
   const resetBucket = limiting.resetsAt === null ? null : Math.round(limiting.resetsAt / 60_000);
   const id = key(sessionId, turnId, status.accountKey, level, kind, limiting.minutes, resetBucket, milestone);
   mkdirSync(paths.notices, { recursive: true, mode: 0o700 });
@@ -69,7 +73,7 @@ export function handleHook(paths, input, now = Date.now()) {
     if (error.code === 'EEXIST') return;
     throw error;
   }
-  return { hookSpecificOutput: { hookEventName: event, additionalContext: advisory(decision, event) } };
+  return { hookSpecificOutput: { hookEventName: event, additionalContext: advisory(decision, event, mode) } };
 }
 
 export function recoveryEvents(paths, sessionId) {
