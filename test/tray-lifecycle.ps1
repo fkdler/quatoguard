@@ -35,8 +35,11 @@ try {
     [IO.File]::WriteAllText($sleeper, 'class Client {static void Main() {System.Threading.Thread.Sleep(45000);}}')
     & $compiler /nologo /target:winexe "/out:$binary" $sleeper
     if ($LASTEXITCODE) { throw 'Test client build failed.' }
-    & $compiler /nologo /target:winexe /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Management.dll /reference:System.Web.Extensions.dll "/reference:$framework\System.Xaml.dll" "/reference:$wpf\PresentationFramework.dll" "/reference:$wpf\PresentationCore.dll" "/reference:$wpf\WindowsBase.dll" "/out:$tray" $testSource
+    $manifest = Join-Path $PSScriptRoot '../scripts/QuotaGuardTray.manifest'
+    $appConfig = Join-Path $PSScriptRoot '../scripts/QuotaGuardTray.exe.config'
+    & $compiler /nologo /target:winexe /codepage:65001 "/win32manifest:$manifest" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Management.dll /reference:System.Web.Extensions.dll "/reference:$framework\System.Xaml.dll" "/reference:$wpf\PresentationFramework.dll" "/reference:$wpf\PresentationCore.dll" "/reference:$wpf\WindowsBase.dll" "/out:$tray" $testSource
     if ($LASTEXITCODE) { throw 'Test tray build failed.' }
+    Copy-Item -LiteralPath $appConfig -Destination ($tray + '.config') -Force
     [IO.File]::WriteAllText($fake, @'
 const {join} = require('node:path');
 const {writeFileSync} = require('node:fs');

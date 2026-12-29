@@ -19,6 +19,8 @@ using WpfInterop = System.Windows.Interop;
 using WpfMedia = System.Windows.Media;
 using WpfThreading = System.Windows.Threading;
 
+[assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
+
 // A Windows GUI entry point for the scheduled task. Only the Node worker reads Codex data.
 internal sealed class QuotaGuardTray : ApplicationContext
 {
@@ -200,8 +202,49 @@ internal sealed class QuotaGuardTray : ApplicationContext
         [DllImport("user32.dll")]
         private static extern bool GetWindowRect(IntPtr hWnd, out WinRect rect);
 
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOZORDER = 0x0004;
+        private const uint SWP_NOACTIVATE = 0x0010;
+
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint flags);
+
         [DllImport("user32.dll")]
         private static extern bool GetCursorPos(out WinPoint pt);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromPoint(WinPoint pt, uint flags);
+
+        [DllImport("shcore.dll")]
+        private static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+
+        private double GetCurrentDpiScaleX()
+        {
+            var src = Wpf.PresentationSource.FromVisual(this);
+            if (src != null && src.CompositionTarget != null && src.CompositionTarget.TransformToDevice.M11 > 0) {
+                return src.CompositionTarget.TransformToDevice.M11;
+            }
+            try {
+                Rectangle area = Screen.PrimaryScreen.WorkingArea;
+                IntPtr monitor = MonitorFromPoint(new WinPoint { X = area.Left + 1, Y = area.Top + 1 }, 1);
+                uint dpiX, dpiY;
+                if (monitor != IntPtr.Zero && GetDpiForMonitor(monitor, 0, out dpiX, out dpiY) == 0 && dpiX > 0) {
+                    return dpiX / 96.0;
+                }
+            } catch {
+                // Fall back to system DPI on older Windows versions without shcore.dll.
+            }
+            return 1.0;
+        }
+
+        private double GetCurrentDpiScaleY()
+        {
+            var src = Wpf.PresentationSource.FromVisual(this);
+            if (src != null && src.CompositionTarget != null && src.CompositionTarget.TransformToDevice.M22 > 0) {
+                return src.CompositionTarget.TransformToDevice.M22;
+            }
+            return GetCurrentDpiScaleX();
+        }
 
         private static bool DetectDarkTheme()
         {
@@ -378,11 +421,34 @@ internal sealed class QuotaGuardTray : ApplicationContext
 
         private void PositionBottomRight()
         {
-            Wpf.Rect area = Wpf.SystemParameters.WorkArea;
+            Rectangle areaPx = Screen.PrimaryScreen.WorkingArea;
+            double scaleX = GetCurrentDpiScaleX();
+            double scaleY = GetCurrentDpiScaleY();
+            IntPtr hwnd = new WpfInterop.WindowInteropHelper(this).Handle;
+            WinRect rect;
+            if (hwnd != IntPtr.Zero && GetWindowRect(hwnd, out rect)) {
+                int winW = rect.Right - rect.Left;
+                int winH = rect.Bottom - rect.Top;
+                if (winW > 0 && winH > 0) {
+                    int marginX = (int)Math.Round(18 * scaleX);
+                    int marginY = (int)Math.Round(18 * scaleY);
+                    SetWindowPos(hwnd, IntPtr.Zero, areaPx.Right - winW - marginX, areaPx.Bottom - winH - marginY,
+                        0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    return;
+                }
+            }
             double w = ActualWidth > 0 ? ActualWidth : Width;
             double h = ActualHeight > 0 ? ActualHeight : 124;
-            Left = area.Right - w - 18;
-            Top = area.Bottom - h - 18;
+            Left = (areaPx.Right / scaleX) - w - 18;
+            Top = (areaPx.Bottom / scaleY) - h - 18;
+        }
+
+        protected override void OnDpiChanged(Wpf.DpiScale oldDpi, Wpf.DpiScale newDpi)
+        {
+            base.OnDpiChanged(oldDpi, newDpi);
+            WpfMedia.TextOptions.SetTextFormattingMode(this,
+                newDpi.DpiScaleX < 1.5 ? WpfMedia.TextFormattingMode.Display : WpfMedia.TextFormattingMode.Ideal);
+            PositionBottomRight();
         }
 
         private bool IsCursorInside()

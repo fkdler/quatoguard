@@ -19,6 +19,7 @@ $taskName = "Codex Quota Guard $hash"
 $registration = Join-Path $CodexHome 'quota-guard\task.json'
 $trayDir = Join-Path $env:LOCALAPPDATA "Codex Quota Guard\$hash"
 $tray = Join-Path $trayDir 'QuotaGuard.Tray.exe'
+$trayConfig = $tray + '.config'
 $existing = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
 
 function Stop-GuardTask {
@@ -41,6 +42,7 @@ if ($Uninstall) {
         Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
     }
     if (Test-Path -LiteralPath $tray -PathType Leaf) { Remove-Item -LiteralPath $tray }
+    if (Test-Path -LiteralPath $trayConfig -PathType Leaf) { Remove-Item -LiteralPath $trayConfig }
     return
 }
 
@@ -49,9 +51,11 @@ $framework = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
 $compiler = Join-Path $framework 'csc.exe'
 $wpf = Join-Path $framework 'WPF'
 $source = Join-Path $PSScriptRoot 'QuotaGuardTray.cs'
+$manifest = Join-Path $PSScriptRoot 'QuotaGuardTray.manifest'
+$appConfig = Join-Path $PSScriptRoot 'QuotaGuardTray.exe.config'
 [IO.Directory]::CreateDirectory($trayDir) | Out-Null
 $build = Join-Path $trayDir ('QuotaGuard.' + [Guid]::NewGuid().ToString('N') + '.exe')
-& $compiler /nologo /target:winexe /optimize+ /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Management.dll /reference:System.Web.Extensions.dll "/reference:$framework\System.Xaml.dll" "/reference:$wpf\PresentationFramework.dll" "/reference:$wpf\PresentationCore.dll" "/reference:$wpf\WindowsBase.dll" "/out:$build" $source
+& $compiler /nologo /target:winexe /optimize+ /codepage:65001 "/win32manifest:$manifest" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Management.dll /reference:System.Web.Extensions.dll "/reference:$framework\System.Xaml.dll" "/reference:$wpf\PresentationFramework.dll" "/reference:$wpf\PresentationCore.dll" "/reference:$wpf\WindowsBase.dll" "/out:$build" $source
 if ($LASTEXITCODE -ne 0) { throw 'Could not build the Windows tray application.' }
 
 # Double trailing backslashes before a closing quote in a Windows argument.
@@ -68,6 +72,7 @@ $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
 if ($LASTEXITCODE -ne 0) { throw 'Could not configure Quota Guard hooks.' }
 Stop-GuardTask
 Move-Item -LiteralPath $build -Destination $tray -Force
+Copy-Item -LiteralPath $appConfig -Destination $trayConfig -Force
 Register-ScheduledTask -TaskName $taskName -Action $action -Trigger @($logon, $check) -Principal $principal -Settings $settings -Force | Out-Null
 @{ taskName = $taskName } | ConvertTo-Json | Set-Content -LiteralPath $registration -Encoding UTF8
 Start-ScheduledTask -TaskName $taskName
