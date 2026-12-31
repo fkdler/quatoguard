@@ -123,6 +123,13 @@ function windowDisplayName(minutes) {
 }
 
 function sendTrayUpdate(status, decision, alert, settings, eligible) {
+  const failureLabels = {
+    missingCodex: '未找到 Codex，请检查安装或配置路径',
+    workspaceRouting: '工作区路由查询失败，请检查网络',
+    network: '请求发送失败，请检查网络',
+    parameters: 'Codex 接口参数不兼容',
+    authentication: '请检查 Codex 登录状态',
+  };
   const windows = (decision?.windows ?? []).map(window => ({
     label: `${windowDisplayName(window.minutes)}剩余 ${window.remaining}%`,
     reset: window.resetsAt,
@@ -137,6 +144,7 @@ function sendTrayUpdate(status, decision, alert, settings, eligible) {
   } : null;
   process.stdout.write(JSON.stringify({
     state: status.state, sampledAt: status.sampledAt, validUntil: status.validUntil,
+    failureLabel: failureLabels[status.category],
     level: eligible?.level ?? 'normal', windows, alert,
     muteId: target ? muteId(status.accountKey, target) : null,
     limiting,

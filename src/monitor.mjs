@@ -15,6 +15,8 @@ export async function sample(codexHome, paths, settings, failures = 0, signal) {
   } catch (error) {
     if (signal?.aborted) throw error;
     result = { state: 'error', reason: error.message };
+    if (error.category) result.category = error.category;
+    if (error.codexSource) result.codexSource = error.codexSource;
   }
   const sampledAt = Date.now();
   const recent = readJson(paths.activity)?.at;

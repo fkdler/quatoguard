@@ -16,7 +16,19 @@ Codex Quota Guard 面向 Windows 上的本地 Codex 会话。项目旨在把客�
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-windows.ps1
 ```
 
-首次安装后，在新的 Codex CLI 会话里用 `/hooks` 检查并信任 Quota Guard 的 Hook。运行 `node src/cli.mjs status` 查看最近的采样。卸载时在安装命令末尾加上 `-Uninstall`。
+首次安装后，在所用 Codex 客户端中检查并信任 Quota Guard 的 Hook（CLI 可用 `/hooks`）。运行 `node src/cli.mjs probe` 立即测试额度读取，`node src/cli.mjs status` 查看最近的后台采样。卸载时在安装命令末尾加上 `-Uninstall`。
+
+## 自动选择 Codex
+
+Windows 用户可以只安装 Codex CLI、VS Code 的 OpenAI Codex 扩展或自带本地 Codex 的 ChatGPT 桌面版中的任意一种。使用默认设置时，QG 按以下顺序查找程序，找到可用版本后就停止搜索。
+
+1. 按 `PATH` 顺序查找 `codex.exe` 或 npm 的 Codex 入口，再检查 `%APPDATA%\npm`。
+2. 检查当前用户的 VS Code、VS Code Insiders 默认扩展目录，优先尝试较新的 OpenAI 扩展。
+3. 通过 Windows 查询当前用户安装的 `OpenAI.Codex` 应用包，使用其中的 `app\resources\codex.exe`。
+
+程序无法启动、初始化失败或接口参数不兼容时，QG 会尝试下一个候选项。登录、网络或工作区路由出错时，本次采样会停止。所有候选项使用同一个 `CODEX_HOME`。桌面版需包含可独立启动的 App Server。
+
+`probe` 和 `status` 输出的 `codexSource` 标明这次使用的来源（`path`、`npm`、`vscode`、`desktop` 或 `configured`）。若要固定程序，在 `CODEX_HOME\quota-guard\settings.json`（默认位于 `%USERPROFILE%\.codex\quota-guard`）把 `codexExecutable` 设为 `codex.exe` 或 npm 的 `codex.js` 绝对路径。设回 `null` 即可恢复自动选择，下一次采样生效。
 
 ## 额度提醒与免打扰
 

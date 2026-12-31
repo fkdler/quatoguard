@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -309,6 +309,84 @@ function command(home, name, input, args = []) {
     encoding: 'utf8', input: input === undefined ? undefined : JSON.stringify(input),
   });
 }
+
+test('Windows probe finds npm Codex with mixed-case Path and spaces', { skip: process.platform !== 'win32' }, t => {
+  const { home } = sandbox(t);
+  const bin = join(home, 'node_modules', '@openai', 'codex', 'bin');
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(home, 'codex.cmd'), '');
+  writeFileSync(join(bin, 'codex.js'), `
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const { id, method } = JSON.parse(line);
+      if (method === 'initialize') console.log(JSON.stringify({ id, result: { userAgent: 'npm-test' } }));
+      if (method === 'account/read') console.log(JSON.stringify({ id, result: { account: null } }));
+    });
+  `);
+  const env = { ...process.env };
+  for (const name of Object.keys(env)) {
+    if (name.toLowerCase() === 'path') delete env[name];
+  }
+  env.Path = home;
+  const result = spawnSync(process.execPath, [entry, 'probe', home], { env, encoding: 'utf8', timeout: 10000 });
+  assert.ifError(result.error);
+  const status = JSON.parse(result.stdout);
+  assert.equal(status.userAgent, 'npm-test', status.reason);
+});
+
+test('distinguishes workspace routing and quota transport failures without exposing RPC details', async t => {
+  const { home, paths } = sandbox(t);
+  for (const [method, message, category] of [
+    ['account/read', 'workspace routing discovery failed', 'workspaceRouting'],
+    ['account/read', 'workspace routing discovery timed out', 'workspaceRouting'],
+    ['account/rateLimits/read', 'error sending request for url', 'network'],
+  ]) {
+    const fake = join(home, 'rpc-error.js');
+    writeFileSync(fake, `
+      require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+        const { id, method } = JSON.parse(line);
+        if (method === 'initialized') return;
+        if (method === '${method}') {
+          const error = { code: -32603, message: '${message} https://private.invalid' };
+          console.log(JSON.stringify({ id, error }));
+          return;
+        }
+        console.log(JSON.stringify({ id, result: { account: { type: 'chatgpt' } } }));
+      });
+    `);
+    const { status } = await sample(home, paths, { ...defaults, codexExecutable: fake });
+    assert.equal(status.category, category);
+    assert.ok(status.reason.startsWith(method));
+    assert.doesNotMatch(JSON.stringify(status), /private/);
+  }
+});
+
+test('retries the quota request with null params when Codex expects unit', async t => {
+  const { home, paths } = sandbox(t);
+  const fake = join(home, 'unit-params.js');
+  writeFileSync(fake, `
+    let attempts = 0;
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const { id, method, params } = JSON.parse(line);
+      if (method === 'initialized') return;
+      const reply = { id, result: {} };
+      if (method === 'account/read') reply.result.account = { type: 'chatgpt' };
+      if (method === 'account/rateLimits/read') {
+        if (++attempts === 1 && params?.excludeResetCreditDetails === true) {
+          console.log(JSON.stringify({ id, error: {
+            code: -32600, message: 'Invalid request: invalid type: map, expected unit'
+          } }));
+          return;
+        }
+        if (attempts !== 2 || params !== null) process.exit(2);
+        reply.result.rateLimits = { primary: { usedPercent: 25, windowDurationMins: 300 } };
+      }
+      console.log(JSON.stringify(reply));
+    });
+  `);
+  const { status } = await sample(home, paths, { ...defaults, codexExecutable: fake });
+  assert.equal(status.state, 'ok', status.reason);
+  assert.equal(status.buckets[0].windows[0].remaining, 75);
+});
 
 test('reads only account RPCs and recognizes a Pro weekly window in the primary slot', async t => {
   const { home, paths } = sandbox(t);

@@ -42,6 +42,7 @@ internal sealed class QuotaGuardTray : ApplicationContext
     private sealed class Reading
     {
         public string state { get; set; }
+        public string failureLabel { get; set; }
         public long sampledAt { get; set; }
         public long validUntil { get; set; }
         public string level { get; set; }
@@ -1243,7 +1244,8 @@ internal sealed class QuotaGuardTray : ApplicationContext
             ShowState(Color.DarkOrange, "运行中，数据已过期", "");
         } else if (current.state != "ok" || current.windows == null || current.windows.Length == 0) {
             if (muteItem.Enabled) muteItem.Enabled = false;
-            ShowState(Color.Firebrick, current.state == "unavailable" ? "额度不可用，请检查登录" : "读取失败，等待重试", "");
+            string fallback = current.state == "unavailable" ? "额度不可用，请检查登录" : "读取失败，等待重试";
+            ShowState(Color.Firebrick, current.failureLabel ?? fallback, "");
         } else {
             var labels = new System.Collections.Generic.List<string>();
             foreach (var window in current.windows) {
