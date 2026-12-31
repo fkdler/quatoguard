@@ -107,7 +107,7 @@ async function queryServer(path, codexHome, timeout, signal) {
   let initialized = false;
   try {
     const server = await request('initialize', {
-      clientInfo: { name: 'codex-quota-guard', version: '0.2.0' },
+      clientInfo: { name: 'codex-quota-guard', version: '0.3.0' },
     });
     initialized = true;
     child.stdin.write('{"method":"initialized"}\n');

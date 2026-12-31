@@ -10,13 +10,21 @@ Codex Quota Guard 面向 Windows 上的本地 Codex 会话。项目旨在把客�
 
 ## 安装与更新
 
-将项目解压到长期保留的目录，在该目录打开 PowerShell。安装和原地更新使用同一条命令。
+解压项目，在解压目录打开 PowerShell。首次安装和更新使用同一条命令。
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-windows.ps1
 ```
 
-首次安装后，在所用 Codex 客户端中检查并信任 Quota Guard 的 Hook（CLI 可用 `/hooks`）。运行 `node src/cli.mjs probe` 立即测试额度读取，`node src/cli.mjs status` 查看最近的后台采样。卸载时在安装命令末尾加上 `-Uninstall`。
+安装成功后，运行文件和卸载快捷方式位于 `%LOCALAPPDATA%\Codex Quota Guard\<实例编号>\`，可以删除解压目录。首次安装或从旧版迁移后，在所用 Codex 客户端中检查并信任 Quota Guard 的 Hook（CLI 可用 `/hooks`）。保留源码时，可在项目根目录运行 `node src/cli.mjs probe` 测试额度读取，或用 `node src/cli.mjs status` 查看最近的后台采样。
+
+## 卸载
+
+双击项目根目录的 **Uninstall.cmd**。如果已删除解压目录，在资源管理器地址栏输入 `%LOCALAPPDATA%\Codex Quota Guard`，打开对应实例目录，双击 **Uninstall Quota Guard** 快捷方式。快捷方式会使用安装时记录的 Codex 主目录，适合安装了多个实例的用户。卸载时需保留 Node.js。
+
+卸载会移除该实例的 Hook、计划任务、托盘和运行文件，保留其他 Hook、提醒设置和恢复记录。使用自定义主目录时，也可运行安装命令并追加 `-Uninstall -CodexHome "你的 Codex 主目录"`。
+
+**旧版已删源码**的用户可以重新解压新版，直接双击 `Uninstall.cmd`。只要原计划任务仍在，卸载程序就能从中找回旧的 Hook 路径。也可以直接运行新版安装命令，迁移到独立的运行目录。
 
 ## 自动选择 Codex
 

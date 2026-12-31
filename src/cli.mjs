@@ -59,7 +59,9 @@ async function main() {
     }
     case 'install-hooks':
     case 'uninstall-hooks': {
-      const file = configureHooks(codexHome, paths, fileURLToPath(import.meta.url), command === 'install-hooks');
+      const [node, entry] = process.argv.slice(4);
+      const previous = node && entry ? { node, entry } : null;
+      const file = configureHooks(codexHome, paths, fileURLToPath(import.meta.url), command === 'install-hooks', previous);
       process.stdout.write(`${file}\n`);
       return;
     }
